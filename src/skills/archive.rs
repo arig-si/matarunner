@@ -688,7 +688,7 @@ mod tests {
             E::Dir("./"),
             E::File("./SKILL.md", b"# Skill\n", 0o644),
             E::Dir("./scripts/"),
-            E::File("./scripts/run.sh", b"echo hi\n", 0o4755),
+            E::File("./scripts/run.sh", b"#!/bin/sh\necho hi\n", 0o4755),
             E::Sym("./scripts/go", "run.sh"),
             E::Hard("./scripts/again.sh", "./scripts/run.sh"),
             E::File("docs/a/../b.md", b"b", 0o600),
@@ -714,11 +714,11 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(at.join("scripts/go")).unwrap(),
-            "echo hi\n"
+            "#!/bin/sh\necho hi\n"
         );
         assert_eq!(
             fs::read_to_string(at.join("scripts/again.sh")).unwrap(),
-            "echo hi\n"
+            "#!/bin/sh\necho hi\n"
         );
         let out = std::process::Command::new(at.join("scripts/run.sh"))
             .output()
