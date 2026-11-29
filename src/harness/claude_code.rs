@@ -1,0 +1,175 @@
+use std::path::{Path, PathBuf};
+
+use agent_client_protocol::AcpAgentConfig;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{Harness, SystemPromptRoute, Tools, Transport};
+use crate::{
+    config::{ClaudeCode, ModelProxy},
+    spend::Spend,
+};
+
+pub const NAME: &str = "claude-code";
+/// The name Matara's Floors use for this harness.
+pub const MATARA_NAME: &str = "claude_code";
+
+/// A `claude_code` profile's `harness_settings`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Claude Code's settings.json for the Station's sessions.
+    #[serde(default)]
+    pub settings_json: Map<String, Value>,
+    /// Whether the session may start subagents.
+    #[serde(default = "yes")]
+    pub subagents: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Settings {
+    pub fn read(v: &Value) -> Result<Self, String> {
+        let v = if v.is_null() { json!({}) } else { v.clone() };
+        let s: Settings = serde_json::from_value(v)
+            .map_err(|e| format!("the profile's harness_settings for {MATARA_NAME}: {e}"))?;
+        if s.settings_json.contains_key("apiKeyHelper") {
+            return Err(format!(
+                "the profile's harness_settings for {MATARA_NAME}: settings_json may not set apiKeyHelper; the runner gives Claude Code its model access"
+            ));
+        }
+        if let Some(env) = s.settings_json.get("env").and_then(Value::as_object)
+            && let Some(k) = env
+                .keys()
+                .find(|k| k.starts_with("ANTHROPIC_") || *k == "CLAUDE_CONFIG_DIR")
+        {
+            return Err(format!(
+                "the profile's harness_settings for {MATARA_NAME}: settings_json may not set env.{k}; the runner gives Claude Code its model access"
+            ));
+        }
+        Ok(s)
+    }
+}
+
+/// Claude Code's own folder: its settings.json and, as `skills`, the Station's Skills.
+fn config_dir(home: &Path, skills: &Path, s: &Settings) -> Result<PathBuf, String> {
+    let dir = home.join("claude");
+    let fail = |e: std::io::Error| {
+        format!(
+            "cannot write Claude Code's config in {}: {e}",
+            dir.display()
+        )
+    };
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let text = serde_json::to_string_pretty(&s.settings_json).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("settings.json"), text).map_err(fail)?;
+    let link = dir.join("skills");
+    if link.symlink_metadata().is_ok() {
+        std::fs::remove_file(&link)
+            .or_else(|_| std::fs::remove_dir_all(&link))
+            .map_err(fail)?;
+    }
+    std::os::unix::fs::symlink(skills, &link).map_err(fail)?;
+    Ok(dir)
+}
+
+pub fn harness(
+    c: &ClaudeCode,
+    proxy: Option<&ModelProxy>,
+    settings: &Value,
+    home: &Path,
+    skills: &Path,
+) -> Result<Harness, String> {
+    let settings = Settings::read(settings)?;
+    let proxy = proxy.ok_or(
+        "MATARUNNER_MODEL_PROXY_URL and MATARUNNER_MODEL_PROXY_KEY are required to run Claude Code",
+    )?;
+    let dir = config_dir(home, skills, &settings)?;
+    tracing::info!(config_dir = %dir.display(), subagents = settings.subagents, "Claude Code's config");
+    Ok(Harness {
+        name: NAME,
+        transport: Transport::Spawn(
+            AcpAgentConfig::new(&c.command)
+                .env("ANTHROPIC_BASE_URL", &proxy.url)
+                .env("ANTHROPIC_AUTH_TOKEN", proxy.key.expose())
+                .env("CLAUDE_CONFIG_DIR", dir.display().to_string())
+                .env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_AGENT_ACP_PROTOCOL", "v1"),
+        ),
+        authenticate: None,
+        session_options: vec![("mode", "default")],
+        price_variant: None,
+        session_meta: session_meta(&settings),
+        takes_skills: true,
+        tools: Tools::Http,
+        system_prompt: SystemPromptRoute::Session,
+        spend: Spend::Reported,
+    })
+}
+
+fn session_meta(s: &Settings) -> Option<Map<String, Value>> {
+    if s.subagents {
+        return None;
+    }
+    // Claude Code names its subagent tool Agent, and Task before that.
+    json!({"claudeCode": {"options": {"disallowedTools": ["Agent", "Task"]}}})
+        .as_object()
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_settings_json_and_subagents() {
+        let s = Settings::read(&json!({"settings_json": {"model": "m", "permissions": {"deny": ["WebFetch"]}}, "subagents": false})).unwrap();
+        assert_eq!(s.settings_json["model"], "m");
+        assert!(!s.subagents);
+        let s = Settings::read(&json!({})).unwrap();
+        assert!(s.settings_json.is_empty() && s.subagents);
+        assert_eq!(Settings::read(&Value::Null).unwrap(), s);
+        assert!(session_meta(&s).is_none());
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_know_and_rerouting_the_model() {
+        let e = Settings::read(&json!({"builtin_skills": ["loop"]})).unwrap_err();
+        assert!(e.contains("unknown field `builtin_skills`"), "{e}");
+        assert!(Settings::read(&json!({"subagents": "no"})).is_err());
+        assert!(Settings::read(&json!({"settings_json": []})).is_err());
+        let e = Settings::read(&json!({"settings_json": {"apiKeyHelper": "x"}})).unwrap_err();
+        assert!(e.contains("apiKeyHelper"), "{e}");
+        let e =
+            Settings::read(&json!({"settings_json": {"env": {"ANTHROPIC_BASE_URL": "http://x"}}}))
+                .unwrap_err();
+        assert!(e.contains("env.ANTHROPIC_BASE_URL"), "{e}");
+        assert!(Settings::read(&json!({"settings_json": {"env": {"FOO": "1"}}})).is_ok());
+    }
+
+    #[test]
+    fn writes_settings_json_and_links_the_skills_in_its_config_dir() {
+        let home = std::env::temp_dir().join(format!("matarunner-cc-{}", std::process::id()));
+        let skills = home.join("skills");
+        std::fs::create_dir_all(skills.join("deploy")).unwrap();
+        let s =
+            Settings::read(&json!({"settings_json": {"model": "m"}, "subagents": false})).unwrap();
+        for _ in 0..2 {
+            let dir = config_dir(&home, &skills, &s).unwrap();
+            assert_eq!(dir, home.join("claude"));
+            let written: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                    .unwrap();
+            assert_eq!(written, json!({"model": "m"}));
+            assert_eq!(std::fs::read_link(dir.join("skills")).unwrap(), skills);
+            assert!(dir.join("skills/deploy").is_dir());
+        }
+        assert_eq!(
+            Value::Object(session_meta(&s).unwrap()),
+            json!({"claudeCode": {"options": {"disallowedTools": ["Agent", "Task"]}}})
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}

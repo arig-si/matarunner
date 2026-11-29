@@ -1,0 +1,178 @@
+use std::{fs, io::Write, path::Path};
+
+use agent_client_protocol::AcpAgentConfig;
+use serde::Deserialize;
+
+use super::{Harness, SystemPromptRoute, Tools, Transport};
+use crate::{
+    config::{Codex, ModelProxy},
+    spend::Spend,
+};
+
+pub const NAME: &str = "codex";
+const PROVIDER: &str = "matara";
+const KEY_VAR: &str = "MODEL_PROXY_KEY";
+/// codex-acp's mode with approval policy `never` and no sandbox. The container is the sandbox and
+/// nobody approves: its default, `agent`, runs Codex's own `bwrap` sandbox and asks a reviewer model
+/// before commands.
+const FULL_ACCESS: &str = "agent-full-access";
+
+/// codex-acp's session option for Codex's fast variant, and the value that turns it on. The option
+/// is offered only for a model that has a fast variant.
+pub const FAST_OPTION: &str = "fast-mode";
+const FAST_ON: &str = "on";
+/// What the table of prices calls the fast variant of a model: `<model>:fast`.
+const FAST_PRICE: &str = "fast";
+
+/// A `codex` profile's `harness_settings`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Whether the session runs the model's fast variant: faster, and dearer per token.
+    #[serde(default)]
+    pub fast: bool,
+}
+
+impl Settings {
+    pub fn parse(v: &serde_json::Value) -> Result<Settings, String> {
+        if v.is_null() {
+            return Ok(Settings::default());
+        }
+        serde_json::from_value(v.clone())
+            .map_err(|e| format!("the profile's harness_settings for {NAME}: {e}"))
+    }
+}
+
+pub fn harness(
+    c: &Codex,
+    proxy: Option<&ModelProxy>,
+    settings: &Settings,
+    skills: &Path,
+) -> Result<Harness, String> {
+    let proxy = proxy.ok_or(
+        "MATARUNNER_MODEL_PROXY_URL and MATARUNNER_MODEL_PROXY_KEY are required to run Codex",
+    )?;
+    let home = std::env::temp_dir().join(format!("matarunner-codex-{}", std::process::id()));
+    write_home(&home, &proxy.url, skills)
+        .map_err(|e| format!("cannot write Codex's config in {}: {e}", home.display()))?;
+    Ok(Harness {
+        name: NAME,
+        transport: Transport::Spawn(
+            AcpAgentConfig::new(&c.command)
+                .env("CODEX_HOME", home.display().to_string())
+                .env(KEY_VAR, proxy.key.expose())
+                .env("NO_BROWSER", "1")
+                .env("INITIAL_AGENT_MODE", FULL_ACCESS),
+        ),
+        authenticate: None,
+        session_options: [("mode", FULL_ACCESS)]
+            .into_iter()
+            .chain(settings.fast.then_some((FAST_OPTION, FAST_ON)))
+            .collect(),
+        price_variant: settings.fast.then_some(FAST_PRICE),
+        session_meta: None,
+        takes_skills: true,
+        tools: Tools::Http,
+        system_prompt: SystemPromptRoute::Session,
+        spend: Spend::Priced(c.prices.clone()),
+    })
+}
+
+fn write_home(home: &Path, proxy_url: &str, skills: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(home)?;
+    // Codex reads the Skills of `$CODEX_HOME/skills` natively.
+    let link = home.join("skills");
+    if link.symlink_metadata().is_ok() {
+        fs::remove_file(&link).or_else(|_| fs::remove_dir_all(&link))?;
+    }
+    std::os::unix::fs::symlink(skills, &link)?;
+    let mut f = fs::File::create(home.join("config.toml"))?;
+    f.write_all(config_toml(proxy_url).as_bytes())
+}
+
+fn config_toml(proxy_url: &str) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
+    format!(
+        "model_provider = {p}\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n[model_providers.{PROVIDER}]\nname = {p}\nbase_url = {u}\nenv_key = {k}\nwire_api = \"responses\"\n",
+        p = quote(PROVIDER),
+        u = quote(&format!("{proxy_url}/v1")),
+        k = quote(KEY_VAR),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn points_codex_at_the_model_proxy_without_its_key() {
+        let toml = config_toml("http://proxy:8317");
+        assert!(toml.starts_with("model_provider = \"matara\"\n"), "{toml}");
+        assert!(toml.contains("[model_providers.matara]\n"), "{toml}");
+        assert!(
+            toml.contains("base_url = \"http://proxy:8317/v1\"\n"),
+            "{toml}"
+        );
+        assert!(toml.contains("env_key = \"MODEL_PROXY_KEY\"\n"), "{toml}");
+        assert!(toml.contains("wire_api = \"responses\"\n"), "{toml}");
+    }
+
+    #[test]
+    fn asks_for_the_fast_variant_only_when_the_profile_does() {
+        let c = Codex {
+            command: "codex-acp".into(),
+            prices: Default::default(),
+        };
+        let proxy = ModelProxy {
+            url: "http://proxy:8317".into(),
+            key: crate::config::Secret("k".into()),
+        };
+        let skills =
+            std::env::temp_dir().join(format!("matarunner-codex-fast-{}", std::process::id()));
+        let plain = harness(&c, Some(&proxy), &Settings::default(), &skills).unwrap();
+        assert_eq!(plain.session_options, vec![("mode", FULL_ACCESS)]);
+        assert_eq!(plain.price_variant, None);
+        let fast = harness(&c, Some(&proxy), &Settings { fast: true }, &skills).unwrap();
+        assert_eq!(
+            fast.session_options,
+            vec![("mode", FULL_ACCESS), ("fast-mode", "on")]
+        );
+        assert_eq!(fast.price_variant, Some("fast"));
+    }
+
+    #[test]
+    fn reads_the_profile_settings_and_refuses_unknown_ones() {
+        use serde_json::json;
+        assert_eq!(Settings::parse(&json!(null)).unwrap(), Settings::default());
+        assert_eq!(Settings::parse(&json!({})).unwrap(), Settings::default());
+        assert!(Settings::parse(&json!({"fast": true})).unwrap().fast);
+        assert!(Settings::parse(&json!({"fast": "yes"})).is_err());
+        assert!(Settings::parse(&json!({"speed": 1})).is_err());
+    }
+
+    #[test]
+    fn runs_commands_unasked_and_unsandboxed() {
+        let toml = config_toml("http://proxy:8317");
+        assert!(toml.contains("approval_policy = \"never\"\n"), "{toml}");
+        assert!(
+            toml.contains("sandbox_mode = \"danger-full-access\"\n"),
+            "{toml}"
+        );
+        assert!(!toml.contains("auto_review"), "{toml}");
+    }
+
+    #[test]
+    fn links_the_station_skills_into_codex_home() {
+        let dir =
+            std::env::temp_dir().join(format!("matarunner-codex-test-{}", std::process::id()));
+        let skills = dir.join("skills-src");
+        fs::create_dir_all(skills.join("one")).unwrap();
+        fs::write(skills.join("one/SKILL.md"), "x").unwrap();
+        let home = dir.join("home");
+        write_home(&home, "http://proxy:8317", &skills).unwrap();
+        write_home(&home, "http://proxy:8317", &skills).unwrap();
+        assert!(home.join("skills/one/SKILL.md").exists());
+        assert!(home.join("config.toml").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

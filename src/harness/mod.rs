@@ -1,0 +1,132 @@
+mod claude_code;
+pub mod codex;
+mod remote_acp;
+
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
+use agent_client_protocol_http::HttpClient;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::{
+    config::{Config, Secret},
+    floor::Profile,
+    skills::Installed,
+    spend::Spend,
+};
+
+pub enum Transport {
+    Spawn(AcpAgentConfig),
+    Dial { url: String, secret: Secret },
+}
+
+pub enum Tools {
+    Http,
+    OverAcp,
+}
+
+pub enum SystemPromptRoute {
+    Session,
+    SessionOrFirstTurn,
+}
+
+pub struct Harness {
+    pub name: &'static str,
+    pub transport: Transport,
+    pub authenticate: Option<&'static str>,
+    pub session_options: Vec<(&'static str, &'static str)>,
+    /// Suffix of the model's key in the price table, when the session runs a dearer variant of it.
+    pub price_variant: Option<&'static str>,
+    /// `_meta` of `session/new`.
+    pub session_meta: Option<Map<String, Value>>,
+    /// Whether the harness reads the Skills the runner unpacked.
+    pub takes_skills: bool,
+    pub tools: Tools,
+    pub system_prompt: SystemPromptRoute,
+    pub spend: Spend,
+}
+
+pub fn for_profile(
+    profile: &Profile,
+    config: &Config,
+    skills: &Installed,
+) -> Result<Harness, String> {
+    let settings = &profile.harness_settings;
+    match profile.harness.as_str() {
+        claude_code::NAME | claude_code::MATARA_NAME => claude_code::harness(
+            &config.claude_code,
+            config.model_proxy.as_ref(),
+            settings,
+            &config.home,
+            &skills.dir,
+        ),
+        codex::NAME => {
+            let settings = codex::Settings::parse(settings)?;
+            codex::harness(
+                &config.codex,
+                config.model_proxy.as_ref(),
+                &settings,
+                &skills.dir,
+            )
+        }
+        remote_acp::NAME => {
+            no_settings(remote_acp::NAME, settings)?;
+            remote_acp::harness(&config.remote_acp)
+        }
+        other => Err(format!(
+            "the profile names the harness {other}; this runner drives {}, {} and {}",
+            claude_code::MATARA_NAME,
+            codex::NAME,
+            remote_acp::NAME
+        )),
+    }
+}
+
+/// The `harness_settings` of a harness that takes none.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoSettings {}
+
+fn no_settings(harness: &str, v: &Value) -> Result<(), String> {
+    if v.is_null() {
+        return Ok(());
+    }
+    serde_json::from_value::<NoSettings>(v.clone())
+        .map(|_| ())
+        .map_err(|e| format!("the profile's harness_settings for {harness}: {e}"))
+}
+
+impl Transport {
+    pub fn connect(self) -> Result<DynConnectTo<Client>, String> {
+        match self {
+            Transport::Spawn(c) => Ok(DynConnectTo::new(AcpAgent::new(c))),
+            Transport::Dial { url, secret } => {
+                let mut auth =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+                        .map_err(|_| {
+                            "the remote ACP secret is not a valid header value".to_owned()
+                        })?;
+                auth.set_sensitive(true);
+                let headers =
+                    reqwest::header::HeaderMap::from_iter([(reqwest::header::AUTHORIZATION, auth)]);
+                let client = HttpClient::builder(&url)
+                    .configure_http(|h| h.default_headers(headers))
+                    .build()
+                    .map_err(|e| format!("cannot dial the remote ACP agent at {url}: {e}"))?;
+                Ok(DynConnectTo::new(client))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_harness_without_settings_takes_only_an_empty_object() {
+        assert!(no_settings("codex", &Value::Null).is_ok());
+        assert!(no_settings("codex", &serde_json::json!({})).is_ok());
+        let e = no_settings("codex", &serde_json::json!({"subagents": false})).unwrap_err();
+        assert!(e.contains("unknown field `subagents`"), "{e}");
+    }
+}

@@ -1,0 +1,38 @@
+[workspace]
+members = [".", "test-driver"]
+
+[package]
+name = "matarunner"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/arig-si/matarunner"
+publish = false
+
+[dependencies]
+agent-client-protocol = { version = "5.5.1", features = ["process", "unstable_mcp_over_acp", "unstable_end_turn_token_usage"] }
+agent-client-protocol-http = { version = "5.5.1", features = ["client"] }
+axum = "0.8.9"
+flate2 = "1.1.11"
+futures = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tar = { version = "0.4.46", default-features = false }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+rmcp = { version = "3.11.0", features = ["server", "transport-streamable-http-server", "macros"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+test-driver = { path = "test-driver" }
+tokio = { version = "1.54.1", features = ["process", "net"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
