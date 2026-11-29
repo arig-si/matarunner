@@ -396,7 +396,7 @@ async fn refuses_harness_settings_it_does_not_know() {
 async fn stdio_runner(
     fail: &[&str],
     accept: bool,
-) -> (std::process::Output, PathBuf, support::Fake) {
+) -> (std::process::Output, PathBuf, support::Fake, Duration) {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
     let mut a = agent_json("answer: done");
     a["profile"] =
@@ -407,6 +407,8 @@ async fn stdio_runner(
     let (home_s, record_s) = (home.display().to_string(), record.display().to_string());
     let command = bin.display().to_string();
     let fail = serde_json::to_string(fail).unwrap();
+    // timed from the runner's start, so building the driver and the fake does not count
+    let started = std::time::Instant::now();
     let child = spawn(
         &floor_url,
         "http://unused",
@@ -430,16 +432,17 @@ async fn stdio_runner(
         support::until("a turn ended", || !recorded(&record, "prompt").is_empty()).await;
         fake.accept();
     }
-    (exit(child, Duration::from_secs(40)).await, record, fake)
+    let out = exit(child, Duration::from_secs(40)).await;
+    (out, record, fake, started.elapsed())
 }
 
 #[tokio::test]
 async fn exits_non_zero_after_a_failed_turn_though_the_stdio_harness_stays_up() {
-    let started = std::time::Instant::now();
-    let (out, record, fake) = stdio_runner(&["API Error: Request rejected (429)"], false).await;
+    let (out, record, fake, elapsed) =
+        stdio_runner(&["API Error: Request rejected (429)"], false).await;
     let log = log(&out);
     assert!(!out.status.success(), "{log}");
-    assert!(started.elapsed() < Duration::from_secs(30), "{log}");
+    assert!(elapsed < Duration::from_secs(30), "{log}");
     assert_eq!(recorded(&record, "prompt").len(), 1, "{log}");
     assert!(log.contains("ERROR"), "{log}");
     assert!(log.contains("failed the turn"), "{log}");
@@ -454,7 +457,7 @@ async fn exits_non_zero_after_a_failed_turn_though_the_stdio_harness_stays_up() 
 
 #[tokio::test]
 async fn exits_after_a_normal_end_though_the_stdio_harness_stays_up() {
-    let (out, _record, _fake) = stdio_runner(&[], true).await;
+    let (out, _record, _fake, _elapsed) = stdio_runner(&[], true).await;
     assert!(out.status.success(), "{}", log(&out));
 }
 
