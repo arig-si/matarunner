@@ -85,7 +85,7 @@ async fn installs_the_skills_reports_ready_and_works_the_item_it_is_given() {
         &remote_url,
         SECRET,
         &[("MATARUNNER_LISTEN", &listen), ("MATARUNNER_HOME", &home_s)],
-        &["MATARUNNER_WORK_ITEM_ID"],
+        &["MATARUNNER_WORK_ITEM_ID", "MATARUNNER_RUN"],
     );
 
     let mut seen = Vec::new();
@@ -133,8 +133,8 @@ async fn installs_the_skills_reports_ready_and_works_the_item_it_is_given() {
         }
     };
     assert_eq!(post(json!({"work_item": ITEM})).await.status(), 400);
-    assert_eq!(post(json!({"id": ITEM})).await.status(), 202);
-    assert_eq!(post(json!({"id": ITEM})).await.status(), 409);
+    assert_eq!(post(json!({"id": ITEM, "run": 1})).await.status(), 202);
+    assert_eq!(post(json!({"id": ITEM, "run": 1})).await.status(), 409);
     assert_eq!(readyz(&listen).await.unwrap().0, 503);
 
     let out = exit(child, Duration::from_secs(30)).await;
@@ -301,7 +301,7 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
     let command = bin.display().to_string();
     let mut child = spawn(
         &floor_url,
-        "http://unused",
+        "http://unused.invalid",
         SECRET,
         &[
             ("MATARUNNER_HOME", &home_s),
@@ -411,7 +411,7 @@ async fn stdio_runner(
     let started = std::time::Instant::now();
     let child = spawn(
         &floor_url,
-        "http://unused",
+        "http://unused.invalid",
         SECRET,
         &[
             ("MATARUNNER_HOME", &home_s),
@@ -533,8 +533,8 @@ async fn beats_while_a_slow_skill_is_prepared_before_it_reads_the_work_item() {
     assert!(
         early
             .iter()
-            .all(|b| b.agent_reads == 0 && b.body == json!({})),
-        "before /agent is read, no run: {early:?}"
+            .all(|b| b.agent_reads == 0 && b.body == json!({"run": 1})),
+        "before /agent is read, the assigned run: {early:?}"
     );
     let out = exit(child, Duration::from_secs(30)).await;
     assert!(out.status.success(), "{}", log(&out));

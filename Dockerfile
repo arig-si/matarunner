@@ -4,7 +4,6 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --locked --release -p matarunner --bin matarunner \
  && cp target/release/matarunner /matarunner \
  && mkdir -p /work
@@ -57,31 +56,54 @@ RUN mise install && mise reshim \
  && rm -rf /opt/mise/cache/* /opt/rust/rustup/downloads/* /opt/rust/rustup/tmp/*
 USER root
 
-# General tools every agent reached for, in system paths so the /work and runner-home volumes
-# cannot hide them (nothing is installed under a home directory):
-# - a headless Chromium (Playwright's chromium-headless-shell, with its system libraries) in
-#   /opt/pw, found through PLAYWRIGHT_BROWSERS_PATH; Playwright for Node (NODE_PATH, CommonJS
-#   `require`; `playwright-node` is its CLI, while `playwright` on PATH is the Python one (mise shim); ES modules import it from /opt/playwright/lib/node_modules) and for Python (the
-#   default python's site-packages), at the versions that want the same browser build (1255): the
-#   Node 1.65.1 and the Python 1.65.2 releases; check it when moving either;
-# - /usr/bin/python3, the default python, for scripts and shebangs that name it;
-# - a neutral git identity in /etc/gitconfig, which a Floor overrides with git config, GIT_AUTHOR_*
-#   and GIT_COMMITTER_*, or a repository's own settings.
+# Install Playwright and its browser outside the mounted work and home directories.
+# The pinned Node and Python packages use the same Chromium build.
+# The Node CLI is playwright-node and the Python CLI is playwright.
+# System Git defaults can be overridden by repository config or Git identity variables.
 ARG PLAYWRIGHT_NODE_VERSION=1.65.1
 ARG PLAYWRIGHT_PY_VERSION=1.65.2
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw \
     NODE_PATH=/opt/playwright/lib/node_modules
 RUN export MISE_CACHE_DIR=/tmp/mise \
+ && export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
  && npm install -g --omit=dev --cache /tmp/npm --prefix /opt/playwright playwright@$PLAYWRIGHT_NODE_VERSION \
  && ln -s /opt/playwright/bin/playwright /usr/local/bin/playwright-node \
- && playwright-node install --with-deps --only-shell chromium \
+ && playwright-node install-deps chromium \
  && uv pip install --system --break-system-packages --no-cache playwright==$PLAYWRIGHT_PY_VERSION \
  && ln -s "$(mise which python)" /usr/bin/python3 \
- && chmod -R a+rX /opt/pw /opt/playwright \
+ && chmod -R a+rX /opt/playwright \
  && rm -rf /var/lib/apt/lists/* /tmp/mise /tmp/npm /root/.cache \
  && git config --system user.name "Matara Agent" \
  && git config --system user.email "agent@matara.invalid" \
  && git config --system safe.directory '*'
+
+# Archive names, builds and cache directories come from Playwright 1.65.1.
+# Update the archive pins when changing the Playwright browser builds.
+RUN case "$TARGETARCH" in \
+      amd64) chrome_platform=linux64 ffmpeg_archive=ffmpeg-linux.zip \
+        chrome_sha=77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458 \
+        ffmpeg_sha=ee986434d158f74fb5d9c5ff1092026ceedb63f324fe90b5be89460926b7b679 ;; \
+      arm64) chrome_platform=linux-arm64 ffmpeg_archive=ffmpeg-linux-arm64.zip \
+        chrome_sha=e1262e9f4f244c441dcb54aa0e9abe4cf7b266ab02dc666fd975bd55aba9b3dc \
+        ffmpeg_sha=457360e803a7d8d5f8f7f5ecf562b2d338f6b4f7f86339d0c31938a451e8878b ;; \
+      *) echo "no Playwright build for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && download_dir=$(mktemp -d) \
+ && cd "$download_dir" \
+ && curl -fsSLo chromium.zip "https://cdn.playwright.dev/builds/cft/159.0.8154.6/$chrome_platform/chrome-headless-shell-$chrome_platform.zip" \
+ && curl -fsSLo ffmpeg.zip "https://cdn.playwright.dev/dbazure/download/playwright/builds/ffmpeg/1013/$ffmpeg_archive" \
+ && printf '%s  %s\n' "$chrome_sha" chromium.zip "$ffmpeg_sha" ffmpeg.zip | sha256sum -c - \
+ && mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" \
+ && unzip -q chromium.zip -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1255" \
+ && unzip -q ffmpeg.zip -d "$PLAYWRIGHT_BROWSERS_PATH/ffmpeg-1013" \
+ && touch "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1255/INSTALLATION_COMPLETE" \
+          "$PLAYWRIGHT_BROWSERS_PATH/ffmpeg-1013/INSTALLATION_COMPLETE" \
+ && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \
+ && rm -rf "$download_dir"
+
+# Register the verified cache with Playwright and prevent a download on a cache miss.
+RUN --network=none MISE_CACHE_DIR=/tmp/mise playwright-node install --only-shell chromium \
+ && rm -rf /tmp/mise
 
 ENV MATARUNNER_WORKDIR=/work
 WORKDIR /work

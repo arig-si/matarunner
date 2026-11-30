@@ -2,14 +2,14 @@ mod claude_code;
 pub mod codex;
 mod remote_acp;
 
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo, Error, ErrorCode};
 use agent_client_protocol_http::HttpClient;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    config::{Config, Secret},
-    floor::Profile,
+    config::{Config, RUNNER_TOKEN, Secret},
+    engine::Profile,
     skills::Installed,
     spend::Spend,
 };
@@ -20,7 +20,8 @@ pub enum Transport {
 }
 
 pub enum Tools {
-    Http,
+    ClaudeHttp,
+    ConfiguredHttp,
     OverAcp,
 }
 
@@ -49,9 +50,11 @@ pub fn for_profile(
     profile: &Profile,
     config: &Config,
     skills: &Installed,
+    work_item_id: &str,
+    mcp_url: &str,
 ) -> Result<Harness, String> {
     let settings = &profile.harness_settings;
-    match profile.harness.as_str() {
+    let mut harness = match profile.harness.as_str() {
         claude_code::NAME | claude_code::MATARA_NAME => claude_code::harness(
             &config.claude_code,
             config.model_proxy.as_ref(),
@@ -65,7 +68,9 @@ pub fn for_profile(
                 &config.codex,
                 config.model_proxy.as_ref(),
                 &settings,
+                &config.home.join("codex").join(work_item_id),
                 &skills.dir,
+                mcp_url,
             )
         }
         remote_acp::NAME => {
@@ -78,7 +83,47 @@ pub fn for_profile(
             codex::NAME,
             remote_acp::NAME
         )),
+    }?;
+    if let Transport::Spawn(process) = &mut harness.transport {
+        *process = git_environment(process.clone(), config);
     }
+    Ok(harness)
+}
+
+pub fn session_missing(harness: &str, error: &Error, id: &str) -> bool {
+    if error.code == ErrorCode::RESOURCE_NOT_FOUND {
+        return error
+            .data
+            .as_ref()
+            .and_then(|data| data["sessionId"].as_str())
+            == Some(id);
+    }
+    harness == codex::NAME && codex::session_missing(error, id)
+}
+
+fn git_environment(process: AcpAgentConfig, config: &Config) -> AcpAgentConfig {
+    // Git parses this environment value as shell-quoted key/value pairs. The name
+    // also survives Codex's default filtering of variables whose names contain KEY.
+    let mut parameters = std::env::var("GIT_CONFIG_PARAMETERS").unwrap_or_default();
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let prefix = format!("http.{}/", config.engine_url);
+    for (key, value) in [
+        (
+            "extraHeader",
+            format!("Authorization: Bearer {}", config.runner_token.expose()),
+        ),
+        ("followRedirects", "false".to_owned()),
+    ] {
+        if !parameters.is_empty() {
+            parameters.push(' ');
+        }
+        parameters.push_str(&quote(&format!("{prefix}.{key}")));
+        parameters.push('=');
+        parameters.push_str(&quote(&value));
+    }
+    process
+        .env("GIT_CONFIG_PARAMETERS", parameters)
+        .env(RUNNER_TOKEN, config.runner_token.expose())
 }
 
 /// The `harness_settings` of a harness that takes none.

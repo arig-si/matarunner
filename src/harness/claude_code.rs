@@ -96,14 +96,15 @@ pub fn harness(
                 .env("ANTHROPIC_AUTH_TOKEN", proxy.key.expose())
                 .env("CLAUDE_CONFIG_DIR", dir.display().to_string())
                 .env("DISABLE_AUTOUPDATER", "1")
-                .env("CLAUDE_AGENT_ACP_PROTOCOL", "v1"),
+                .env("CLAUDE_AGENT_ACP_PROTOCOL", "v1")
+                .env("MCP_PROTOCOL_NEGOTIATION", "legacy"),
         ),
         authenticate: None,
         session_options: vec![("mode", "default")],
         price_variant: None,
         session_meta: session_meta(&settings),
         takes_skills: true,
-        tools: Tools::Http,
+        tools: Tools::ClaudeHttp,
         system_prompt: SystemPromptRoute::Session,
         spend: Spend::Reported,
     })
@@ -142,9 +143,10 @@ mod tests {
         assert!(Settings::read(&json!({"settings_json": []})).is_err());
         let e = Settings::read(&json!({"settings_json": {"apiKeyHelper": "x"}})).unwrap_err();
         assert!(e.contains("apiKeyHelper"), "{e}");
-        let e =
-            Settings::read(&json!({"settings_json": {"env": {"ANTHROPIC_BASE_URL": "http://x"}}}))
-                .unwrap_err();
+        let e = Settings::read(
+            &json!({"settings_json": {"env": {"ANTHROPIC_BASE_URL": "http://proxy.example"}}}),
+        )
+        .unwrap_err();
         assert!(e.contains("env.ANTHROPIC_BASE_URL"), "{e}");
         assert!(Settings::read(&json!({"settings_json": {"env": {"FOO": "1"}}})).is_ok());
     }

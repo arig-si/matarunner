@@ -1,11 +1,11 @@
 use std::{fs, io::Write, path::Path};
 
-use agent_client_protocol::AcpAgentConfig;
+use agent_client_protocol::{AcpAgentConfig, Error, ErrorCode};
 use serde::Deserialize;
 
 use super::{Harness, SystemPromptRoute, Tools, Transport};
 use crate::{
-    config::{Codex, ModelProxy},
+    config::{Codex, ModelProxy, RUNNER_TOKEN},
     spend::Spend,
 };
 
@@ -47,13 +47,14 @@ pub fn harness(
     c: &Codex,
     proxy: Option<&ModelProxy>,
     settings: &Settings,
+    home: &Path,
     skills: &Path,
+    mcp_url: &str,
 ) -> Result<Harness, String> {
     let proxy = proxy.ok_or(
         "MATARUNNER_MODEL_PROXY_URL and MATARUNNER_MODEL_PROXY_KEY are required to run Codex",
     )?;
-    let home = std::env::temp_dir().join(format!("matarunner-codex-{}", std::process::id()));
-    write_home(&home, &proxy.url, skills)
+    write_home(home, &proxy.url, skills, mcp_url)
         .map_err(|e| format!("cannot write Codex's config in {}: {e}", home.display()))?;
     Ok(Harness {
         name: NAME,
@@ -72,13 +73,26 @@ pub fn harness(
         price_variant: settings.fast.then_some(FAST_PRICE),
         session_meta: None,
         takes_skills: true,
-        tools: Tools::Http,
+        tools: Tools::ConfiguredHttp,
         system_prompt: SystemPromptRoute::Session,
         spend: Spend::Priced(c.prices.clone()),
     })
 }
 
-fn write_home(home: &Path, proxy_url: &str, skills: &Path) -> std::io::Result<()> {
+pub fn session_missing(error: &Error, id: &str) -> bool {
+    // Codex ACP v1 can pass the app-server's lookup failure through as an internal error.
+    error.code == ErrorCode::INTERNAL_ERROR
+        && error
+            .data
+            .as_ref()
+            .and_then(|data| data["details"].as_str())
+            .is_some_and(|detail| {
+                detail == format!("thread not loaded: {id}")
+                    || detail == format!("no rollout found for thread id {id}")
+            })
+}
+
+fn write_home(home: &Path, proxy_url: &str, skills: &Path, mcp_url: &str) -> std::io::Result<()> {
     fs::create_dir_all(home)?;
     // Codex reads the Skills of `$CODEX_HOME/skills` natively.
     let link = home.join("skills");
@@ -87,13 +101,14 @@ fn write_home(home: &Path, proxy_url: &str, skills: &Path) -> std::io::Result<()
     }
     std::os::unix::fs::symlink(skills, &link)?;
     let mut f = fs::File::create(home.join("config.toml"))?;
-    f.write_all(config_toml(proxy_url).as_bytes())
+    f.write_all(config_toml(proxy_url, mcp_url).as_bytes())
 }
 
-fn config_toml(proxy_url: &str) -> String {
+fn config_toml(proxy_url: &str, mcp_url: &str) -> String {
     let quote = |s: &str| serde_json::Value::from(s).to_string();
     format!(
-        "model_provider = {p}\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n[model_providers.{PROVIDER}]\nname = {p}\nbase_url = {u}\nenv_key = {k}\nwire_api = \"responses\"\n",
+        "model_provider = {p}\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n\n[model_providers.{PROVIDER}]\nname = {p}\nbase_url = {u}\nenv_key = {k}\nwire_api = \"responses\"\n\n[mcp_servers.matara]\nurl = {mcp}\nbearer_token_env_var = \"{RUNNER_TOKEN}\"\n",
+        mcp = quote(mcp_url),
         p = quote(PROVIDER),
         u = quote(&format!("{proxy_url}/v1")),
         k = quote(KEY_VAR),
@@ -106,11 +121,14 @@ mod tests {
 
     #[test]
     fn points_codex_at_the_model_proxy_without_its_key() {
-        let toml = config_toml("http://proxy:8317");
+        let toml = config_toml(
+            "http://proxy.example:8317",
+            "http://engine.example/work_items/w/mcp",
+        );
         assert!(toml.starts_with("model_provider = \"matara\"\n"), "{toml}");
         assert!(toml.contains("[model_providers.matara]\n"), "{toml}");
         assert!(
-            toml.contains("base_url = \"http://proxy:8317/v1\"\n"),
+            toml.contains("base_url = \"http://proxy.example:8317/v1\"\n"),
             "{toml}"
         );
         assert!(toml.contains("env_key = \"MODEL_PROXY_KEY\"\n"), "{toml}");
@@ -124,15 +142,26 @@ mod tests {
             prices: Default::default(),
         };
         let proxy = ModelProxy {
-            url: "http://proxy:8317".into(),
+            url: "http://proxy.example:8317".into(),
             key: crate::config::Secret("k".into()),
         };
-        let skills =
+        let home =
             std::env::temp_dir().join(format!("matarunner-codex-fast-{}", std::process::id()));
-        let plain = harness(&c, Some(&proxy), &Settings::default(), &skills).unwrap();
+        let build = |settings: &Settings| {
+            harness(
+                &c,
+                Some(&proxy),
+                settings,
+                &home,
+                &home.join("skills-src"),
+                "http://engine.example/work_items/w/mcp",
+            )
+            .unwrap()
+        };
+        let plain = build(&Settings::default());
         assert_eq!(plain.session_options, vec![("mode", FULL_ACCESS)]);
         assert_eq!(plain.price_variant, None);
-        let fast = harness(&c, Some(&proxy), &Settings { fast: true }, &skills).unwrap();
+        let fast = build(&Settings { fast: true });
         assert_eq!(
             fast.session_options,
             vec![("mode", FULL_ACCESS), ("fast-mode", "on")]
@@ -152,7 +181,10 @@ mod tests {
 
     #[test]
     fn runs_commands_unasked_and_unsandboxed() {
-        let toml = config_toml("http://proxy:8317");
+        let toml = config_toml(
+            "http://proxy.example:8317",
+            "http://engine.example/work_items/w/mcp",
+        );
         assert!(toml.contains("approval_policy = \"never\"\n"), "{toml}");
         assert!(
             toml.contains("sandbox_mode = \"danger-full-access\"\n"),
@@ -169,8 +201,20 @@ mod tests {
         fs::create_dir_all(skills.join("one")).unwrap();
         fs::write(skills.join("one/SKILL.md"), "x").unwrap();
         let home = dir.join("home");
-        write_home(&home, "http://proxy:8317", &skills).unwrap();
-        write_home(&home, "http://proxy:8317", &skills).unwrap();
+        write_home(
+            &home,
+            "http://proxy.example:8317",
+            &skills,
+            "http://engine.example/work_items/w/mcp",
+        )
+        .unwrap();
+        write_home(
+            &home,
+            "http://proxy.example:8317",
+            &skills,
+            "http://engine.example/work_items/w/mcp",
+        )
+        .unwrap();
         assert!(home.join("skills/one/SKILL.md").exists());
         assert!(home.join("config.toml").exists());
         fs::remove_dir_all(&dir).unwrap();

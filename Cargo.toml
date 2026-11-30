@@ -13,6 +13,7 @@ publish = false
 agent-client-protocol = { version = "5.5.1", features = ["process", "unstable_mcp_over_acp", "unstable_end_turn_token_usage"] }
 agent-client-protocol-http = { version = "5.5.1", features = ["client"] }
 axum = "0.8.9"
+eventsource-stream = "0.2.3"
 flate2 = "1.1.11"
 futures = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }

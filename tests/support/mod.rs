@@ -15,7 +15,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{any, get, post},
+    routing::{any, get, post, put},
 };
 use futures::StreamExt;
 use rmcp::{
@@ -38,6 +38,8 @@ pub const CHILD: &str = "01900000-0000-7000-8000-0000000000c1";
 pub const CUSTOMER: &str = "omega";
 pub const REJECTION: &str = "Say it in full";
 pub const AMENDMENT: &str = "Plan only the launch day";
+const TOKEN: &str = "engine-test-token";
+pub const FILE_DIGEST: &str = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
 pub const STATION: &str = "st-1";
 
 #[derive(Default)]
@@ -45,10 +47,10 @@ pub struct Floor {
     pub state: String,
     pub inbox: Vec<String>,
     pub usage: Vec<Value>,
-    /// Each `POST /parked`, as the number of Spend Reports filed before it: a runner that
+    /// Each `PUT /parked`, as the number of Spend Reports filed before it: a runner that
     /// parks after its first turn ended shows 1, one that parked during it would show 0.
     pub parked: Vec<usize>,
-    /// Answer `POST /parked` with a 500.
+    /// Answer `PUT /parked` with a 500.
     pub fail_parked: bool,
     /// Each `POST /transcript`: its `turn` and its body.
     pub transcript: Vec<(u64, String)>,
@@ -62,7 +64,7 @@ pub struct Floor {
     pub push_back_round: u64,
     pub amend_after: Duration,
     pub child_push_back: Option<String>,
-    /// What `/stations/{STATION}/setup` answers, and each Skill's archive by name.
+    /// What `/rest/v1/stations/{STATION}/setup` answers, and each Skill's archive by name.
     pub setup: Value,
     pub archives: std::collections::HashMap<String, Vec<u8>>,
     /// How long each Skill archive takes to be served: a slow preparation.
@@ -71,24 +73,15 @@ pub struct Floor {
     pub archive_served_at: Option<std::time::Instant>,
     /// The setup and archive requests, in order.
     pub fetched: Vec<String>,
-    /// `actual.run` as `/agent` shows it; `actual` is null when none. As Matara does, a session
-    /// report with a lower `run` is answered 409, and one without `run` is taken only while no
-    /// report with a `run` was taken.
+    /// `actual.run` shown by the agent read and checked on Session reports.
     pub run: Option<i64>,
     /// Each session report taken, in order.
     pub sessions: Vec<Value>,
     /// Each session report refused, with the status it got.
     pub refused_sessions: Vec<(u16, Value)>,
-    /// Answer `POST /session` with 404, as a floor-services without the route.
-    pub no_session_route: bool,
-    /// Answer `POST /session` with 502, as when Matara cannot be reached.
+    /// Answer Session reports with 502 while the engine is unavailable.
     pub session_down: bool,
-    /// The `run` `/agent` shows in place of `run` until a report is refused with 409: an
-    /// operator's `running` that reaches Matara between the runner's read and its report.
-    pub stale_run: Option<i64>,
-    /// Keep showing `stale_run` after a 409: the operator's report never lands.
-    pub stale_sticks: bool,
-    /// Answer every `POST /session` with this status and a problem body, as Matara's 422.
+    /// Answer every `PUT /session` with this status and a problem body, as Matara's 422.
     pub refuse_sessions_with: Option<u16>,
     /// Answer `/agent` with 502 once the first turn is filed and until the second is: the wait
     /// after a failed first turn.
@@ -99,7 +92,7 @@ pub struct Floor {
     pub agent_reads: usize,
     /// Each heartbeat that arrived, answered or not.
     pub heartbeats: Vec<Beat>,
-    /// Answer `POST /heartbeat` with this status and a problem body, as a floor-services that
+    /// Answer `PUT /heartbeat` with this status and a problem body, as a engine that
     /// fails; 204 when unset.
     pub heartbeat_status: Option<u16>,
     /// Each time a wake stream opened or closed, with the number open after it, and the number
@@ -107,7 +100,7 @@ pub struct Floor {
     pub links: Vec<(std::time::Instant, usize, usize)>,
 }
 
-/// One heartbeat as the fake floor-services saw it.
+/// One heartbeat as the fake engine saw it.
 #[derive(Debug, Clone)]
 pub struct Beat {
     pub at: std::time::Instant,
@@ -124,7 +117,7 @@ pub struct Beat {
 pub struct Fake {
     pub floor: Arc<Mutex<Floor>>,
     wake: Arc<watch::Sender<u64>>,
-    /// Bumped to end every open wake stream from floor-services' side.
+    /// Bumped to end every open wake stream from engine' side.
     cut: Arc<watch::Sender<u64>>,
     agent: Arc<Value>,
 }
@@ -152,7 +145,7 @@ impl Drop for Link {
 }
 
 impl Fake {
-    /// Ends every open wake stream, as a floor-services that drops its connections.
+    /// Ends every open wake stream, as a engine that drops its connections.
     pub fn cut_wakes(&self) {
         self.cut.send_modify(|n| *n += 1);
     }
@@ -221,7 +214,7 @@ impl Fake {
         self.floor.lock().unwrap().usage.clone()
     }
 
-    /// The transcript as floor-services was sent it, one JSON value a line.
+    /// The transcript as engine was sent it, one JSON value a line.
     pub fn transcript(&self) -> Vec<Value> {
         self.floor
             .lock()
@@ -336,18 +329,35 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
                 async move { mcp.handle(req).await.map(Body::new) }
             }),
         )
-        .route(&format!("/work_items/{ITEM}/agent"), get(agent))
-        .route(&format!("/work_items/{ITEM}/wake"), get(wake))
-        .route(&format!("/work_items/{ITEM}/usage"), post(usage))
-        .route(&format!("/work_items/{ITEM}/parked"), post(parked))
-        .route(&format!("/work_items/{ITEM}/session"), post(session))
-        .route(&format!("/work_items/{ITEM}/heartbeat"), post(heartbeat))
-        .route(&format!("/work_items/{ITEM}/transcript"), post(transcript))
-        .route(&format!("/stations/{STATION}/setup"), get(setup))
+        .route(&format!("/rest/v1/items/{ITEM}/agent"), get(agent))
+        .route(&format!("/rest/v1/items/{ITEM}/wake"), get(wake))
+        .route(&format!("/rest/v1/items/{ITEM}/spend"), post(usage))
+        .route(&format!("/rest/v1/items/{ITEM}/parked"), put(parked))
+        .route(&format!("/rest/v1/items/{ITEM}/session"), put(session))
+        .route(&format!("/rest/v1/items/{ITEM}/heartbeat"), put(heartbeat))
         .route(
-            &format!("/stations/{STATION}/skills/{{name}}/archive"),
-            get(archive),
+            &format!("/rest/v1/items/{ITEM}/transcript"),
+            post(transcript),
         )
+        .route(&format!("/rest/v1/stations/{STATION}/setup"), get(setup))
+        .route("/rest/v1/revisions/rev-1/skills/{name}", get(archive))
+        .route(
+            &format!("/rest/v1/items/{ITEM}/attachments/{FILE_DIGEST}"),
+            get(|| async { "hi" }),
+        )
+        .layer(axum::middleware::from_fn(
+            |req: Request, next: axum::middleware::Next| async move {
+                if req
+                    .headers()
+                    .get("authorization")
+                    .is_some_and(|h| h == format!("Bearer {TOKEN}").as_str())
+                {
+                    next.run(req).await
+                } else {
+                    axum::http::StatusCode::UNAUTHORIZED.into_response()
+                }
+            },
+        ))
         .with_state(fake.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -362,7 +372,7 @@ async fn agent(State(f): State<Fake>) -> Response {
     if floor.agent_down_while_waiting && floor.usage.len() == 1 {
         return (
             axum::http::StatusCode::BAD_GATEWAY,
-            Json(json!({"error": "Matara is down"})),
+            Json(json!({"errors":{"detail": "Matara is down"}})),
         )
             .into_response();
     }
@@ -370,53 +380,44 @@ async fn agent(State(f): State<Fake>) -> Response {
     a["pending"] = json!(floor.inbox.len());
     a["request"] = json!(floor.request);
     a["push_back_round"] = json!(floor.push_back_round);
-    a["actual"] = match floor.stale_run.or(floor.run) {
+    a["actual"] = match floor.run {
         Some(run) => {
             json!({"value": "running", "run": run, "crashes": 0, "since": "2026-11-26T10:00:00Z"})
         }
         None => Value::Null,
     };
     a["session"] = floor.sessions.last().cloned().unwrap_or(Value::Null);
-    Json(a).into_response()
+    Json(json!({"data": a})).into_response()
 }
 
-/// floor-services' pass-through to Matara's `PUT /work_items/{id}/session`.
+/// Engine `PUT /rest/v1/items/{id}/session`.
 async fn session(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let refuse = |floor: &mut Floor, status: u16, body: Value| {
         floor.refused_sessions.push((status, body));
         (
             axum::http::StatusCode::from_u16(status).unwrap(),
-            [("content-type", "application/problem+json")],
-            Json(json!({"type": "about:blank", "title": "refused", "status": status, "detail": "refused by the fake"})),
+            Json(json!({"errors": {"detail": "refused by the fake"}})),
         )
             .into_response()
     };
-    if floor.no_session_route {
-        return refuse(&mut floor, 404, body);
-    }
     if floor.session_down {
         return refuse(&mut floor, 502, body);
     }
     if let Some(status) = floor.refuse_sessions_with {
         return refuse(&mut floor, status, body);
     }
-    let stored = floor.sessions.iter().rev().find_map(|s| s["run"].as_i64());
-    let stale = match body["run"].as_i64() {
-        Some(r) => floor.run.is_some_and(|actual| r < actual),
-        None => stored.is_some(),
-    };
-    if stale {
-        if !floor.stale_sticks {
-            floor.stale_run = None;
-        }
+    if body["run"]
+        .as_i64()
+        .is_none_or(|run| floor.run.is_some_and(|actual| run < actual))
+    {
         return refuse(&mut floor, 409, body);
     }
-    floor.sessions.push(body);
-    axum::http::StatusCode::NO_CONTENT.into_response()
+    floor.sessions.push(body.clone());
+    Json(json!({"data": {"session": body}})).into_response()
 }
 
-/// floor-services' pass-through to Matara's `PUT /work_items/{id}/heartbeat`.
+/// Engine `PUT /rest/v1/items/{id}/heartbeat`.
 async fn heartbeat(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let beat = Beat {
@@ -433,13 +434,13 @@ async fn heartbeat(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
             Json(json!({"type": "about:blank", "title": "refused", "status": status, "detail": "refused by the fake"})),
         )
             .into_response(),
-        None => axum::http::StatusCode::NO_CONTENT.into_response(),
+        None => Json(json!({"data": {"heard": {"run": floor.heartbeats.last().unwrap().body["run"]}}})).into_response(),
     }
 }
 
 async fn setup(State(f): State<Fake>) -> Json<Value> {
     f.floor.lock().unwrap().fetched.push("setup".into());
-    Json(f.floor.lock().unwrap().setup.clone())
+    Json(json!({"data": f.floor.lock().unwrap().setup}))
 }
 
 async fn archive(
@@ -458,7 +459,7 @@ async fn archive(
         Some(bytes) => ([("content-type", "application/gzip")], bytes.clone()).into_response(),
         None => (
             axum::http::StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("no Skill {name}")})),
+            Json(json!({"errors":{"detail": format!("no Skill {name}")}})),
         )
             .into_response(),
     }
@@ -471,35 +472,33 @@ async fn parked(State(f): State<Fake>) -> Response {
     if floor.fail_parked {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "no parking today"})),
+            Json(json!({"errors":{"detail": "no parking today"}})),
         )
             .into_response();
     }
     axum::http::StatusCode::NO_CONTENT.into_response()
 }
 
-async fn transcript(
-    State(f): State<Fake>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-    body: String,
-) -> Response {
+async fn transcript(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     if floor.fail_transcript {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "no transcripts today"})),
+            Json(json!({"errors":{"detail": "no transcripts today"}})),
         )
             .into_response();
     }
-    let turn = q.get("turn").and_then(|t| t.parse().ok()).unwrap_or(0);
-    floor.transcript.push((turn, body));
-    axum::http::StatusCode::CREATED.into_response()
+    floor.transcript.push((
+        body["turn"].as_u64().unwrap(),
+        body["jsonl"].as_str().unwrap().to_owned(),
+    ));
+    Json(json!({"data": {"seq": floor.transcript.len()}})).into_response()
 }
 
 async fn usage(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     f.floor.lock().unwrap().usage.push(body.clone());
-    let filed = body["cost_usd"].as_f64().unwrap_or(0.0) > 0.0;
-    Json(json!({"filed": filed, "spend_report_id": if filed { json!("sr-1") } else { Value::Null }, "amount_nano": "0"}))
+    let filed = body["amount_nano"].as_i64().unwrap() > 0;
+    Json(json!({"data": {"filed": filed, "spend_report_id": if filed { json!("sr-1") } else { Value::Null }, "amount_nano": body["amount_nano"]}}))
         .into_response()
 }
 
@@ -508,39 +507,33 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
     let link = Link::open(&f);
     let mut cut = f.cut.subscribe();
     cut.mark_unchanged();
-    let last = Arc::new(Mutex::new(None::<String>));
+    let mut last = (None, 0);
     let events = WatchStream::new(f.wake.subscribe())
         .take_until(async move {
             let _ = cut.changed().await;
         })
-        .map(move |w| {
+        .flat_map(move |_| {
             let _ = &link;
-            w
-        })
-        .filter_map(move |_| {
-            let (pending, state) = {
-                let floor = fake.floor.lock().unwrap();
-                (floor.inbox.len(), floor.state.clone())
+            let floor = fake.floor.lock().unwrap();
+            let (state, pending) = (floor.state.clone(), floor.inbox.len());
+            let mut frames = Vec::new();
+            let mut emit = |name, data: Value| {
+                frames.push(Ok::<_, Infallible>(
+                    Event::default().event(name).data(data.to_string()),
+                ));
             };
-            let changed = last.lock().unwrap().replace(state.clone()).as_ref() != Some(&state);
-            async move {
-                let event = if state == "accepted" || state == "cancelled" {
-                    Event::default()
-                        .event(state.clone())
-                        .data(json!({"state": state}).to_string())
-                } else if changed {
-                    Event::default()
-                        .event("state")
-                        .data(json!({"state": state}).to_string())
-                } else if pending > 0 {
-                    Event::default()
-                        .event("inbox")
-                        .data(json!({"pending": pending}).to_string())
-                } else {
-                    return None;
-                };
-                Some(Ok::<_, Infallible>(event))
+            if matches!(state.as_str(), "accepted" | "cancelled") {
+                emit(state.clone(), json!({"state": state}));
+            } else {
+                if last.0.as_ref() != Some(&state) {
+                    emit("state".into(), json!({"state": state}));
+                }
+                if last.1 != pending && pending > 0 {
+                    emit("inbox".into(), json!({"pending": pending}));
+                }
             }
+            last = (Some(state), pending);
+            futures::stream::iter(frames)
         });
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(1)))
 }
@@ -636,6 +629,7 @@ impl Tools {
         if entries.is_empty() {
             return ok("Nothing new.");
         }
+        self.fake.wake.send_modify(|n| *n += 1);
         ok(format!(
             "{} new, oldest first:\n\n1. {}",
             entries.len(),
@@ -828,12 +822,17 @@ pub fn spawn(
     extra: &[(&str, &str)],
     without: &[&str],
 ) -> Child {
+    let home = home();
+    let token_file = home.join("runner-token");
+    std::fs::write(&token_file, TOKEN).unwrap();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_matarunner"));
     cmd.env_clear()
-        .env("MATARUNNER_FLOOR_SERVICES_URL", floor_url)
+        .env("MATARUNNER_ENGINE_URL", floor_url)
         .env("MATARUNNER_STATION_ID", STATION)
+        .env("MATARUNNER_RUNNER_TOKEN_FILE", token_file)
+        .env("MATARUNNER_RUN", "1")
         .env("MATARUNNER_WORK_ITEM_ID", ITEM)
-        .env("MATARUNNER_HOME", home())
+        .env("MATARUNNER_HOME", home)
         .env("MATARUNNER_WORKDIR", std::env::temp_dir())
         .env("MATARUNNER_REMOTE_ACP_URL", remote_url)
         .env("MATARUNNER_REMOTE_ACP_SECRET", secret)

@@ -1,9 +1,7 @@
 //! What the runner does with a turn the harness failed: a refusal for a model limit or an
 //! overload is a wait on the model account, retried after the reset the error states (or with
 //! a capped backoff); any other failure is retried a few times with a short backoff. Both are
-//! bounded; past the bound the runner gives up on the item. Until the operator suspends a
-//! runner that waits on the model account, the runner stays awake through the whole wait and
-//! holds its worker slot all that time.
+//! bounded; past the bound the runner gives up on the item.
 
 use std::time::{Duration, SystemTime};
 
@@ -99,10 +97,7 @@ impl Policy {
                     Some(r) => r.saturating_add(RESET_MARGIN),
                     None => backoff(LIMIT_FIRST, n, LIMIT_CAP),
                 };
-                // A stated reset is waited out however long it is (up to `RESET_CAP`). Until
-                // the operator suspends a runner that waits on the model account, the runner
-                // is awake and holds its worker slot for the whole wait. The bound in time is
-                // for guessed waits only.
+                // The wait budget applies only to backoff when the error does not state a reset.
                 let waited = now.duration_since(first).unwrap_or_default();
                 if reset.is_none() && waited.saturating_add(after) > self.limit_wait {
                     return Decision::GiveUp(format!(

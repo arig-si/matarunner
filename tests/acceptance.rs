@@ -116,7 +116,7 @@ async fn delegates_is_woken_during_its_turn_accepts_and_exits() {
     let usage = fake.usage();
     assert_eq!(usage.len(), 2, "{usage:?}");
     for u in &usage {
-        assert!((u["cost_usd"].as_f64().unwrap() - 0.01).abs() < 1e-9, "{u}");
+        assert_eq!(u["amount_nano"], 10_000_000);
         assert_eq!(
             (u["input_tokens"].as_u64(), u["output_tokens"].as_u64()),
             (Some(120), Some(30))
@@ -166,7 +166,7 @@ async fn delegates_is_woken_during_its_turn_accepts_and_exits() {
 }
 
 #[tokio::test]
-async fn goes_on_when_floor_services_refuses_the_transcript() {
+async fn goes_on_when_engine_refuses_the_transcript() {
     let (fake, floor_url) = start("answer: ok").await;
     fake.floor.lock().unwrap().accept_on_return = true;
     fake.floor.lock().unwrap().fail_transcript = true;
@@ -370,8 +370,7 @@ async fn waits_idle_until_woken_then_takes_one_turn() {
 }
 
 #[tokio::test]
-async fn tells_floor_services_it_is_parked_after_a_turn_with_nothing_pending_and_never_during_one()
-{
+async fn tells_engine_it_is_parked_after_a_turn_with_nothing_pending_and_never_during_one() {
     let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;
     fake.floor.lock().unwrap().accept_on_return = true;
     let mut options = Options::new(SECRET);
@@ -390,7 +389,7 @@ async fn tells_floor_services_it_is_parked_after_a_turn_with_nothing_pending_and
 }
 
 #[tokio::test]
-async fn tells_floor_services_again_after_a_poll_that_leads_to_no_turn() {
+async fn tells_engine_again_after_a_poll_that_leads_to_no_turn() {
     let (fake, floor_url) = start("answer: done").await;
     let (_record, remote_url) = driver(Options::new(SECRET)).await;
 
@@ -418,7 +417,7 @@ async fn tells_floor_services_again_after_a_poll_that_leads_to_no_turn() {
 }
 
 #[tokio::test]
-async fn tells_floor_services_again_after_a_wake_that_leads_to_no_turn() {
+async fn tells_engine_again_after_a_wake_that_leads_to_no_turn() {
     let (fake, floor_url) = start("answer: done").await;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
 
@@ -439,7 +438,7 @@ async fn tells_floor_services_again_after_a_wake_that_leads_to_no_turn() {
 }
 
 #[tokio::test]
-async fn goes_on_when_floor_services_refuses_the_parked_call() {
+async fn goes_on_when_engine_refuses_the_parked_call() {
     let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;
     {
         let mut f = fake.floor.lock().unwrap();
@@ -454,7 +453,7 @@ async fn goes_on_when_floor_services_refuses_the_parked_call() {
     assert_eq!(record.of("prompt").len(), 2, "{log}");
     assert_eq!(fake.parked(), [1]);
     assert!(
-        log.contains("could not tell floor-services that the runner is waiting")
+        log.contains("could not tell the engine that the runner is waiting")
             && log.contains("no parking today"),
         "{log}"
     );
@@ -486,7 +485,7 @@ async fn returns_on_the_first_turn_reports_zero_and_waits_in_review() {
     assert_eq!(
         fake.usage(),
         vec![
-            json!({"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "estimate": false, "model": "model-x"})
+            json!({"amount_nano": 0, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "estimate": false, "model": "model-x"})
         ]
     );
     assert!(
@@ -692,9 +691,9 @@ async fn cancels_the_turn_in_flight_files_its_spend_and_exits() {
 
     let usage = fake.usage();
     assert_eq!(usage.len(), 1, "{usage:?}");
-    assert!(
-        (usage[0]["cost_usd"].as_f64().unwrap() - 0.02).abs() < 1e-9,
-        "the last Spend Report carries what the turn spent: {usage:?}"
+    assert_eq!(
+        usage[0]["amount_nano"], 20_000_000,
+        "final cancellation spend"
     );
     assert_eq!(
         (
@@ -787,7 +786,7 @@ fn with_inputs(request: &str, state: &str) -> Value {
     let mut a = support::agent_json(request);
     a["state"] = json!(state);
     a["attachments"] = json!([
-        {"label": "Spec", "size": 20, "sha256": "abc", "url": "/work_items/w/attachments/abc"},
+        {"label": "Spec", "size": 2, "sha256": support::FILE_DIGEST, "url": format!("/rest/v1/items/{ITEM}/attachments/{}", support::FILE_DIGEST)},
         {"label": "Docs", "size": null, "url": "https://example.com/docs"}
     ]);
     a
@@ -814,54 +813,18 @@ async fn lists_the_inputs_in_the_first_turn_of_an_item_in_work() {
         first.starts_with("answer: done\n\nInputs attached to this item"),
         "{first}"
     );
-    assert!(
-        first.contains(&format!("- Spec (20 bytes, sha256 abc): {floor_url}/work_items/w/attachments/abc\n- Docs: https://example.com/docs")),
-        "{first}"
-    );
-    assert!(
-        first.contains("attach the same File to the child item you create"),
-        "{first}"
-    );
-}
-
-#[tokio::test]
-async fn lists_the_inputs_in_the_handoff_message() {
-    let (fake, floor_url) = support::start_as(
-        with_inputs("answer: done", "in_handoff"),
-        Duration::from_millis(100),
-    )
-    .await;
-    fake.floor.lock().unwrap().state = "in_handoff".into();
-    let (record, remote_url) = driver(Options::new(SECRET)).await;
-    let child = spawn_runner(&floor_url, &remote_url, SECRET);
-    until("the first turn is filed", || fake.usage().len() == 1).await;
-    fake.accept();
-    let out = exit(child, Duration::from_secs(10)).await;
-    assert!(out.status.success(), "{}", log(&out));
-    let first = record.of("prompt")[0]["text"][0]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        first.starts_with(&format!("You have a new work item in handoff: {ITEM}.")),
-        "{first}"
-    );
-    assert!(
-        first.contains(&format!(
-            "- Spec (20 bytes, sha256 abc): {floor_url}/work_items/w/attachments/abc"
-        )),
-        "{first}"
-    );
+    let prefix = format!("- Spec (2 bytes, sha256 {}): ", support::FILE_DIGEST);
+    let path = first
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "hi");
     assert!(
         first.contains("- Docs: https://example.com/docs"),
         "{first}"
     );
     assert!(
-        first.contains("A Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent"),
-        "{first}"
-    );
-    assert!(
-        first.find("Inputs attached").unwrap() < first.find("Review it").unwrap(),
+        first.contains("attach the same File to the child item you create"),
         "{first}"
     );
 }
@@ -910,14 +873,7 @@ async fn exits_after_a_normal_end_though_the_remote_agent_holds_the_connection()
     assert!(out.status.success(), "{}", log(&out));
 }
 
-// The session reports (ADR-0023): what floor-services was sent on POST /session, in order.
-
-fn runs(fake: &support::Fake) -> Vec<i64> {
-    fake.sessions()
-        .iter()
-        .map(|s| s["run"].as_i64().unwrap())
-        .collect()
-}
+// The session reports (ADR-0023): what engine was sent on POST /session, in order.
 
 #[tokio::test]
 async fn reports_working_before_each_turn_and_idle_while_it_waits() {
@@ -941,7 +897,7 @@ async fn reports_working_before_each_turn_and_idle_while_it_waits() {
     assert_eq!(
         fake.parked(),
         [1],
-        "the parked call stays for today's operator"
+        "the runner reports parking between turns"
     );
     assert!(fake.refused_sessions().is_empty());
 }
@@ -1016,7 +972,8 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
     let mut options = Options::new(SECRET);
     options.turn_delay = Duration::from_millis(3500);
     let (_record, remote_url) = driver(options).await;
-    let out = runner(&floor_url, &remote_url, SECRET).await;
+    let child = spawn_runner_with(&floor_url, &remote_url, SECRET, &[("MATARUNNER_RUN", "3")]);
+    let out = exit(child, Duration::from_secs(20)).await;
     let log = log(&out);
     assert!(out.status.success(), "{log}");
     let beats = fake.heartbeats();
@@ -1024,8 +981,8 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
         beats
             .iter()
             .filter(|b| b.agent_reads == 0)
-            .all(|b| b.body == json!({})),
-        "no run before /agent is read: {beats:?}"
+            .all(|b| b.body == json!({"run": 3})),
+        "assigned run before /agent is read: {beats:?}"
     );
     let known: Vec<_> = beats.iter().filter(|b| b.reports > 0).collect();
     assert!(
@@ -1043,7 +1000,7 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
 }
 
 #[tokio::test]
-async fn goes_on_when_floor_services_does_not_take_the_heartbeat() {
+async fn goes_on_when_engine_does_not_take_the_heartbeat() {
     let (fake, floor_url) = start("answer: done").await;
     {
         let mut f = fake.floor.lock().unwrap();
@@ -1093,89 +1050,6 @@ async fn opens_its_wake_stream_again_within_seconds_when_it_is_lost() {
     let out = exit(child, Duration::from_secs(20)).await;
     assert!(out.status.success(), "{}", log(&out));
     until("the exit is seen", || fake.wake_open() == 0).await;
-}
-
-#[tokio::test]
-async fn a_wake_before_the_reset_reports_waiting_again_with_the_new_run_and_sends_nothing() {
-    let (fake, floor_url) = start("answer: done").await;
-    let mut options = Options::new(SECRET);
-    options.fail_turns = vec!["API Error: 429 usage limit (resets in 1h)".into()];
-    let (record, remote_url) = driver(options).await;
-    let dir = home();
-    let name = dir.join("actor-name");
-    std::fs::write(&name, format!("wi-{ITEM}\n")).unwrap();
-    let listen = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
-    };
-    let child = spawn_runner_with(
-        &floor_url,
-        &remote_url,
-        SECRET,
-        &[
-            ("MATARUNNER_LISTEN", &listen),
-            ("MATARUNNER_WORK_ITEM_FROM", name.to_str().unwrap()),
-            // a beat on the wake is not one that came at its time
-            ("MATARUNNER_HEARTBEAT_SECONDS", "60"),
-        ],
-    );
-    until("the runner reports waiting", || {
-        fake.statuses().last().map(String::as_str) == Some("waiting")
-    })
-    .await;
-    let until_first = fake.sessions()[1]["until"].clone();
-    // A suspend and a resume: the operator reports `running` with a new run, then Substrate
-    // probes /readyz after a quiet spell, which is the wake.
-    fake.floor.lock().unwrap().run = Some(2);
-    let probe = format!("http://{listen}/readyz");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if reqwest::get(&probe).await.is_ok_and(|r| r.status() == 200) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the runner is ready again after the wake");
-    until("the wait is reported again with the new run", || {
-        runs(&fake).last() == Some(&2)
-    })
-    .await;
-    until("a beat with the new run, at once on the wake", || {
-        fake.heartbeats()
-            .iter()
-            .any(|b| b.body == json!({"run": 2}))
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        record.of("prompt").len(),
-        1,
-        "nothing sent before the reset"
-    );
-    let s = fake.sessions();
-    assert_eq!(fake.statuses()[..2], ["working", "waiting"]);
-    assert!(
-        s[2..]
-            .iter()
-            .all(|r| r["status"] == "waiting" && r["until"] == until_first),
-        "{s:?}"
-    );
-    fake.accept();
-    let out = exit(child, Duration::from_secs(20)).await;
-    let log = log(&out);
-    assert!(out.status.success(), "{log}");
-    assert_eq!(record.of("prompt").len(), 1, "{log}");
-    assert!(log.contains("woken before the wait is over"), "{log}");
-    // The wake opened the stream again, and the item was never left with none open.
-    let links = fake.links();
-    assert!(
-        links.iter().filter(|(_, open, _)| *open == 2).count() >= 1
-            || links.iter().filter(|(_, open, _)| *open == 1).count() >= 2,
-        "{links:?}"
-    );
-    fake.held_until(fake.sessions().len());
 }
 
 #[tokio::test]
@@ -1238,55 +1112,7 @@ async fn retries_another_failure_reported_retrying_then_gives_up_and_exits_non_z
 }
 
 #[tokio::test]
-async fn reads_the_work_item_again_and_reports_again_when_the_run_moved_on() {
-    let (fake, floor_url) = start("answer: done").await;
-    {
-        let mut f = fake.floor.lock().unwrap();
-        f.accept_on_return = true;
-        f.run = Some(2);
-        f.stale_run = Some(1);
-    }
-    let (_record, remote_url) = driver(Options::new(SECRET)).await;
-
-    let out = runner(&floor_url, &remote_url, SECRET).await;
-    let log = log(&out);
-    assert!(out.status.success(), "{log}");
-    assert_eq!(
-        fake.refused_sessions(),
-        [(409, json!({"status": "working", "turn": 1, "run": 1}))]
-    );
-    assert_eq!(
-        fake.sessions(),
-        [json!({"status": "working", "turn": 1, "run": 2})],
-        "{log}"
-    );
-}
-
-#[tokio::test]
-async fn carries_on_as_before_with_a_floor_services_without_the_session_route() {
-    let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;
-    {
-        let mut f = fake.floor.lock().unwrap();
-        f.accept_on_return = true;
-        f.no_session_route = true;
-    }
-    let (record, remote_url) = driver(Options::new(SECRET)).await;
-
-    let out = runner(&floor_url, &remote_url, SECRET).await;
-    let log = log(&out);
-    assert!(out.status.success(), "{log}");
-    assert_eq!(record.of("prompt").len(), 2, "{log}");
-    assert_eq!(
-        fake.refused_sessions().len(),
-        3,
-        "each report tried once, none again"
-    );
-    assert_eq!(log.matches("takes no session reports").count(), 1, "{log}");
-    assert_eq!(fake.parked(), [1]);
-}
-
-#[tokio::test]
-async fn a_report_floor_services_cannot_take_never_holds_up_the_turn_and_arrives_later() {
+async fn a_report_engine_cannot_take_never_holds_up_the_turn_and_arrives_later() {
     let (fake, floor_url) = start("answer: done").await;
     fake.floor.lock().unwrap().session_down = true;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
@@ -1329,11 +1155,11 @@ async fn one_turn_accepted(set: impl FnOnce(&mut support::Floor)) -> (support::F
 }
 
 #[tokio::test]
-async fn sends_no_run_while_matara_has_none_and_the_report_is_taken() {
+async fn sends_assigned_run_while_actual_is_null() {
     let (fake, log) = one_turn_accepted(|f| f.run = None).await;
     assert_eq!(
         fake.sessions(),
-        [json!({"status": "working", "turn": 1})],
+        [json!({"status": "working", "turn": 1, "run": 1})],
         "{log}"
     );
     assert!(fake.refused_sessions().is_empty());
@@ -1341,7 +1167,14 @@ async fn sends_no_run_while_matara_has_none_and_the_report_is_taken() {
 
 #[tokio::test]
 async fn sends_run_zero_as_it_is() {
-    let (fake, log) = one_turn_accepted(|f| f.run = Some(0)).await;
+    let (fake, url) = start("answer: done").await;
+    fake.floor.lock().unwrap().accept_on_return = true;
+    let (_, remote_url) = driver(Options::new(SECRET)).await;
+    fake.floor.lock().unwrap().run = None;
+    let child = spawn_runner_with(&url, &remote_url, SECRET, &[("MATARUNNER_RUN", "0")]);
+    let out = exit(child, Duration::from_secs(20)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
     assert_eq!(
         fake.sessions(),
         [json!({"status": "working", "turn": 1, "run": 0})],
@@ -1359,37 +1192,6 @@ async fn logs_and_drops_a_report_matara_refuses_for_its_fields() {
         "sent once, not again"
     );
     assert!(log.contains("the session report was refused"), "{log}");
-}
-
-#[tokio::test]
-async fn drops_a_report_refused_for_its_run_when_the_run_never_moves() {
-    let (fake, floor_url) = start("answer: done").await;
-    {
-        let mut f = fake.floor.lock().unwrap();
-        f.run = Some(2);
-        f.stale_run = Some(1);
-        f.stale_sticks = true;
-    }
-    let (_record, remote_url) = driver(Options::new(SECRET)).await;
-    let child = spawn_runner(&floor_url, &remote_url, SECRET);
-    let idle_refusals = |fake: &support::Fake| {
-        fake.refused_sessions()
-            .iter()
-            .filter(|(s, b)| *s == 409 && b["status"] == "idle")
-            .count()
-    };
-    until("the idle report is refused five times", || {
-        idle_refusals(&fake) == 5
-    })
-    .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(idle_refusals(&fake), 5, "dropped after five tries");
-    assert!(fake.sessions().is_empty());
-    fake.accept();
-    let out = exit(child, Duration::from_secs(10)).await;
-    let log = log(&out);
-    assert!(out.status.success(), "{log}");
-    assert!(log.contains("dropping it"), "{log}");
 }
 
 #[tokio::test]
@@ -1421,7 +1223,7 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
 }
 
 #[tokio::test]
-async fn gives_up_within_fifteen_seconds_though_floor_services_cannot_take_the_report() {
+async fn gives_up_within_fifteen_seconds_though_engine_cannot_take_the_report() {
     let (fake, floor_url) = start("answer: done").await;
     fake.floor.lock().unwrap().session_down = true;
     let mut options = Options::new(SECRET);

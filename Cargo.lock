@@ -1471,6 +1471,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
  "axum",
+ "eventsource-stream",
  "flate2",
  "futures",
  "reqwest",

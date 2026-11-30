@@ -1,8 +1,10 @@
 use std::fmt::Write;
 
-use crate::floor::Agent;
+use crate::engine::Agent;
 
 pub const TOOLS_SERVER: &str = "matara";
+
+pub const RESUME_INTERRUPTED: &str = "The runner restarted before it recorded the end of your last turn. Check the current Work Item and inbox, then continue from where you stopped. Do not repeat actions already done.";
 
 pub fn system(a: &Agent) -> String {
     let st = &a.station;
@@ -63,7 +65,7 @@ pub fn inputs(a: &Agent) -> String {
     if a.attachments.is_empty() {
         return String::new();
     }
-    let mut s = String::from("\n\nInputs attached to this item (fetch each from its URL):");
+    let mut s = String::from("\n\nInputs attached to this item:");
     for x in &a.attachments {
         match x.size {
             Some(n) => match x.sha256.as_deref() {
@@ -130,7 +132,7 @@ pub fn wake(pending: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floor::{Attachment, Station, Target, TargetProfile};
+    use crate::engine::{Attachment, Station, Target, TargetProfile};
 
     fn agent() -> Agent {
         Agent {
@@ -167,7 +169,6 @@ mod tests {
                     recommended: true,
                 }],
             }],
-            actual: None,
         }
     }
 
@@ -219,7 +220,7 @@ mod tests {
                 label: "Spec".into(),
                 size: Some(20),
                 sha256: Some("abc".into()),
-                url: "http://fs/work_items/w/attachments/abc".into(),
+                url: "http://engine.example/work_items/w/attachments/abc".into(),
             },
             Attachment {
                 label: "Docs".into(),
@@ -239,7 +240,7 @@ mod tests {
         let h = handoff(&a);
         assert!(
             h.contains(
-                "It is planned\n\nInputs attached to this item (fetch each from its URL):\n- Spec (20 bytes, sha256 abc): http://fs/work_items/w/attachments/abc\n- Docs: https://example.com/docs\nA Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent: attach to each child the inputs it needs, and no others, with the `attachments` argument of `create_work_item`: a File input by its `file_sha256` (the sha256 shown above), a link by its `url`."
+                "It is planned\n\nInputs attached to this item:\n- Spec (20 bytes, sha256 abc): http://engine.example/work_items/w/attachments/abc\n- Docs: https://example.com/docs\nA Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent: attach to each child the inputs it needs, and no others, with the `attachments` argument of `create_work_item`: a File input by its `file_sha256` (the sha256 shown above), a link by its `url`."
             ),
             "{h}"
         );
@@ -255,9 +256,9 @@ mod tests {
         assert_eq!(first_turn(&agent()), "r");
         let t = first_turn(&with_inputs());
         assert!(t.starts_with("r\n\nInputs attached to this item"), "{t}");
-        assert!(
-            t.contains("- Spec (20 bytes, sha256 abc): http://fs/work_items/w/attachments/abc")
-        );
+        assert!(t.contains(
+            "- Spec (20 bytes, sha256 abc): http://engine.example/work_items/w/attachments/abc"
+        ));
         assert!(t.contains("- Docs: https://example.com/docs"));
         assert!(t.contains("attach the same File to the child item you create"));
     }

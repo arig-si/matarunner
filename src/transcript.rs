@@ -1,5 +1,5 @@
 //! The session's transcript: every `SessionUpdate` of the session, in order, as JSON lines
-//! in a file under `MATARUNNER_HOME`, sent to floor-services at the end of each turn.
+//! in a file under `MATARUNNER_HOME`, sent to the engine at the end of each turn.
 //!
 //! A line is `{"at", "turn", "session", "kind", ...}`: `kind` is `prompt` (the blocks the
 //! runner sent, under `prompt`), `update` (the `SessionUpdate` as ACP serialises it, under
@@ -12,7 +12,7 @@
 //! Nothing here fails or holds up a turn: the turn only appends to memory, a task of its own
 //! writes the file and another sends it, and a write or an upload that fails is logged. The
 //! bytes not sent yet go with the next upload. The file, an id of it (`<file>.id`) and how
-//! much of it floor-services has (`<file>.uploaded`) stay on disk, so a runner started again
+//! much of it the engine has (`<file>.uploaded`) stay on disk, so a runner started again
 //! on the same disk sends what the last one did not, and a part sent twice is kept once.
 
 use std::{
@@ -30,7 +30,7 @@ use tokio::{
     task::{JoinHandle, spawn_blocking},
 };
 
-use crate::floor::{FloorServices, TranscriptError};
+use crate::engine::{Engine, ReportError};
 
 /// A tool call's output (or input) string is cut past this many bytes.
 pub const TOOL_STRING_MAX: usize = 32 * 1024;
@@ -38,11 +38,8 @@ pub const TOOL_STRING_MAX: usize = 32 * 1024;
 pub const STRING_MAX: usize = 128 * 1024;
 /// A line longer than this after the cuts keeps only its kind and size.
 pub const LINE_MAX: usize = 256 * 1024;
-/// At most this many bytes go in one upload; a turn's lines are split at line ends.
-pub const PART_MAX: usize = 512 * 1024;
-/// A part is also cut so that, JSON-escaped, it is at most this many bytes (floor-services
-/// takes 900,000).
-pub const ESCAPED_MAX: usize = 800_000;
+/// Raw UTF-8 bytes per engine upload.
+pub const PART_MAX: usize = 1024 * 1024;
 /// How long the runner waits for the last upload before it exits.
 const FINISH_WITHIN: Duration = Duration::from_secs(5);
 
@@ -67,20 +64,27 @@ pub struct Transcript {
 }
 
 struct Sender {
-    floor: FloorServices,
+    engine: Engine,
     path: PathBuf,
     file_id: String,
-    /// Bytes of the file floor-services has.
+    /// Bytes of the file the engine has.
     sent: u64,
-    /// The length of a part that was not answered: it is sent again as it was, so that
-    /// floor-services keeps once what it may have kept already.
-    retry: Option<u64>,
+    unauthorized: bool,
+    /// The exact unacknowledged part, beginning at `sent`.
+    retry: Option<PendingPart>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingPart {
+    size: u64,
+    turn: u64,
+    attempt: u64,
 }
 
 impl Transcript {
     /// The transcript at `path`, kept as it is when a runner before this one left it there (cut
     /// to its last whole line). Must be called inside the Tokio runtime.
-    pub fn open(path: PathBuf, floor: FloorServices) -> Self {
+    pub fn open(path: PathBuf, engine: Engine) -> Self {
         let (file, len) = match open_file(&path) {
             Ok(r) => (Some(r.0), r.1),
             Err(e) => {
@@ -117,11 +121,12 @@ impl Transcript {
         });
         Transcript {
             sender: Arc::new(Mutex::new(Sender {
-                floor,
+                engine,
                 path: path.clone(),
                 file_id,
                 sent,
-                retry: retry.filter(|_| sent < len),
+                unauthorized: false,
+                retry: retry.filter(|part| part.size <= len - sent),
             })),
             path,
             pending: Vec::new(),
@@ -178,7 +183,7 @@ impl Transcript {
         self.pending.extend_from_slice(line.as_bytes());
     }
 
-    /// Hands the turn's lines to the writer and sends what floor-services does not have yet, in
+    /// Hands the turn's lines to the writer and sends what the engine does not have yet, in
     /// the background: the turn goes on at once. Uploads run one at a time, in order.
     pub fn send(&mut self) {
         let data = std::mem::take(&mut self.pending);
@@ -307,9 +312,9 @@ async fn write_all(
 
 impl Sender {
     async fn send_up_to(&mut self, end: u64, turn: u64, attempt: u64) {
-        while self.sent < end {
+        while !self.unauthorized && self.sent < end {
             // a part that was not answered goes again as it was
-            let to = self.retry.map_or(end, |n| end.min(self.sent + n));
+            let to = self.retry.map_or(end, |part| self.sent + part.size);
             let (path, from) = (self.path.clone(), self.sent);
             let part = match spawn_blocking(move || read_part(&path, from, to)).await {
                 Ok(Ok(p)) => p,
@@ -326,44 +331,49 @@ impl Sender {
                 return;
             }
             let n = part.len() as u64;
-            // noted before the upload: whatever happens to it, a runner started again sends this
-            // very part again, so that a part kept already is not mistaken for a longer one
-            if self.retry != Some(n) {
-                self.retry = Some(n);
+            let send = self.retry.unwrap_or(PendingPart {
+                size: n,
+                turn,
+                attempt,
+            });
+            if self.retry.is_none() {
+                self.retry = Some(send);
                 self.note().await;
             }
-            let sent = self
-                .floor
-                .transcript(turn, attempt, &self.file_id, self.sent, part)
-                .await;
-            match sent {
+            match self
+                .engine
+                .transcript(send.turn, send.attempt, &self.file_id, self.sent, part)
+                .await
+            {
                 Ok(()) => {
-                    tracing::debug!(turn, bytes = n, "sent a part of the transcript");
-                    self.sent += n;
-                    self.retry = None;
-                    self.note().await;
+                    tracing::debug!(turn = send.turn, bytes = n, "sent a part of the transcript")
                 }
-                Err(TranscriptError::Skip(e)) => {
-                    tracing::warn!(turn, bytes = n, error = %e, "floor-services will not keep this part of the transcript; going on without it");
-                    self.sent += n;
-                    self.retry = None;
-                    self.note().await;
+                Err(ReportError::Refused(e)) => {
+                    tracing::warn!(turn = send.turn, bytes = n, error = %e, "the engine will not keep this part of the transcript; going on without it");
                 }
-                Err(TranscriptError::Retry(e)) => {
-                    tracing::warn!(turn, bytes = n, error = %e, "could not send the transcript; trying again after the next turn");
+                Err(ReportError::Unauthorized(e)) => {
+                    tracing::warn!(error = %e, "the engine refused the runner credential for transcripts");
+                    self.unauthorized = true;
+                    return;
+                }
+                Err(ReportError::Retry(e)) => {
+                    tracing::warn!(turn = send.turn, bytes = n, error = %e, "could not send the transcript; trying again at the next upload");
                     return;
                 }
             }
+            self.sent += n;
+            self.retry = None;
+            self.note().await;
         }
     }
 
-    /// Notes on disk how much floor-services has (and the part to send again), by a rename so
+    /// Notes on disk how much the engine has (and the part to send again), by a rename so
     /// that a crash leaves the old note or the new one.
     async fn note(&self) {
         let (path, text) = (
             sent_path(&self.path),
             match self.retry {
-                Some(n) => format!("{} {n}", self.sent),
+                Some(part) => format!("{} {} {} {}", self.sent, part.size, part.turn, part.attempt),
                 None => self.sent.to_string(),
             },
         );
@@ -389,20 +399,27 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// `text` as the whole content of `path`, through a temporary file renamed over it.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = sibling(path, ".tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
 }
 
-/// What the note says: the bytes floor-services has, and the length of the part to send again.
-fn read_sent(path: &Path) -> (u64, Option<u64>) {
+/// The acknowledged offset and metadata of any outstanding upload.
+fn read_sent(path: &Path) -> (u64, Option<PendingPart>) {
     let text = std::fs::read_to_string(sent_path(path)).unwrap_or_default();
     let mut it = text.split_whitespace().map(|t| t.parse::<u64>().ok());
-    (
-        it.next().flatten().unwrap_or(0),
-        it.next().flatten().filter(|n| *n > 0),
-    )
+    let sent = it.next().flatten().unwrap_or(0);
+    let retry = it
+        .next()
+        .flatten()
+        .filter(|size| *size > 0)
+        .map(|size| PendingPart {
+            size,
+            turn: it.next().flatten().unwrap_or(0),
+            attempt: it.next().flatten().unwrap_or(0),
+        });
+    (sent, retry)
 }
 
 fn read_id(path: &Path) -> Option<String> {
@@ -445,48 +462,22 @@ fn new_file_id() -> String {
     )
 }
 
-/// The bytes of `path` from `from`, up to `end`, at most [`PART_MAX`] and, JSON-escaped, at most
-/// [`ESCAPED_MAX`], ending at a line end unless a single line is longer than that.
+/// Read at most one part, ending at a complete JSONL line.
 fn read_part(path: &Path, from: u64, end: u64) -> std::io::Result<Vec<u8>> {
     let mut f = std::fs::File::open(path)?;
     f.seek(SeekFrom::Start(from))?;
     let want = end.saturating_sub(from).min(PART_MAX as u64);
     let mut buf = Vec::with_capacity(want as usize);
     f.take(want).read_to_end(&mut buf)?;
-    if from + (buf.len() as u64) < end {
-        let all = buf.len();
-        cut_to_line_end(&mut buf, all);
+    let complete = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if complete == 0 && buf.len() == PART_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transcript line exceeds the part limit",
+        ));
     }
-    while escaped_len(&buf) > ESCAPED_MAX {
-        let before = buf.len();
-        cut_to_line_end(&mut buf, before / 2);
-        if buf.len() == before {
-            break;
-        }
-    }
+    buf.truncate(complete);
     Ok(buf)
-}
-
-/// `buf` cut to its last line end at or before `limit` bytes, when it has one.
-fn cut_to_line_end(buf: &mut Vec<u8>, limit: usize) {
-    if let Some(i) = buf[..limit.min(buf.len())]
-        .iter()
-        .rposition(|b| *b == b'\n')
-    {
-        buf.truncate(i + 1);
-    }
-}
-
-/// The length of `bytes` as a JSON string, quotes included.
-fn escaped_len(bytes: &[u8]) -> usize {
-    2 + bytes
-        .iter()
-        .map(|b| match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-            0..=0x1f => 6,
-            _ => 1,
-        })
-        .sum::<usize>()
 }
 
 /// One line of the transcript, with its strings cut to size.
@@ -671,7 +662,7 @@ mod tests {
     };
 
     struct Seen {
-        query: String,
+        report: Value,
         body: Vec<u8>,
     }
 
@@ -680,7 +671,7 @@ mod tests {
         seen: Arc<StdMutex<Vec<Seen>>>,
     }
 
-    /// A floor-services that answers the uploads with `answers` in turn, then 201, or never.
+    /// An engine that answers the uploads with `answers` in turn, then 200, or never.
     fn serve(answers: &[u16], hang: bool) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -709,20 +700,23 @@ mod tests {
                     }
                     let mut body = vec![0u8; length];
                     reader.read_exact(&mut body).unwrap();
-                    let query = request
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|t| t.split_once('?'))
-                        .map_or(String::new(), |q| q.1.to_owned());
-                    log.lock().unwrap().push(Seen { query, body });
+                    assert_eq!(
+                        request.split_whitespace().nth(1),
+                        Some("/rest/v1/items/item/transcript")
+                    );
+                    let report: Value = serde_json::from_slice(&body).unwrap();
+                    let body = report["jsonl"].as_str().unwrap().as_bytes().to_vec();
+                    log.lock().unwrap().push(Seen { report, body });
                     if hang {
                         std::thread::sleep(Duration::from_secs(60));
                     }
-                    let status = answers.lock().unwrap().pop().unwrap_or(201);
+                    let status = answers.lock().unwrap().pop().unwrap_or(200);
                     let mut out = stream;
+                    let body = r#"{"data":{}}"#;
                     let _ = write!(
                         out,
-                        "HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
                     );
                 });
             }
@@ -738,17 +732,24 @@ mod tests {
     }
 
     fn open(path: &Path, s: &Server) -> Transcript {
-        Transcript::open(path.to_owned(), FloorServices::new(&s.url, "item").unwrap())
+        Transcript::open(
+            path.to_owned(),
+            Engine::new(
+                crate::engine::client(&crate::config::Secret("test".into())).unwrap(),
+                &s.url,
+                "item",
+                0,
+            )
+            .unwrap(),
+        )
     }
 
     fn query(s: &Server, i: usize) -> (String, u64) {
         let seen = s.seen.lock().unwrap();
-        let q: std::collections::HashMap<_, _> = seen[i]
-            .query
-            .split('&')
-            .filter_map(|p| p.split_once('='))
-            .collect();
-        (q["file"].to_owned(), q["from"].parse().unwrap())
+        (
+            seen[i].report["file"].as_str().unwrap().to_owned(),
+            seen[i].report["from"].as_u64().unwrap(),
+        )
     }
 
     fn turn_of(t: &mut Transcript, turn: u64, text: &str) -> u64 {
@@ -763,7 +764,7 @@ mod tests {
     async fn a_restarted_runner_sends_the_rest_and_a_part_that_was_not_answered_as_it_was() {
         let d = dir("restart");
         let path = d.join("i.jsonl");
-        let first = serve(&[201, 500, 500], false);
+        let first = serve(&[200, 500, 500], false);
         let mut t = open(&path, &first);
         let n1 = turn_of(&mut t, 1, "one");
         t.finish().await;
@@ -780,7 +781,7 @@ mod tests {
         assert_eq!(query(&first, 2), (file.clone(), n1));
         assert_eq!(
             std::fs::read_to_string(sent_path(&path)).unwrap(),
-            format!("{n1} {}", n2 - n1)
+            format!("{n1} {} 2 0", n2 - n1)
         );
         drop(t);
 
@@ -797,6 +798,7 @@ mod tests {
         assert_eq!(query(&second, 1), (file, n2));
         let whole = std::fs::read(&path).unwrap();
         let seen = second.seen.lock().unwrap();
+        assert_eq!(seen[0].report, first.seen.lock().unwrap()[1].report);
         assert_eq!(seen[0].body, whole[n1 as usize..n2 as usize]);
         assert_eq!(seen[1].body, whole[n2 as usize..n3 as usize]);
         assert_eq!(
@@ -819,7 +821,7 @@ mod tests {
         assert_eq!(first.seen.lock().unwrap().len(), 1);
         assert_eq!(
             std::fs::read_to_string(sent_path(&path)).unwrap(),
-            format!("0 {n1}")
+            format!("0 {n1} 1 0")
         );
         drop(t);
         // lines were appended meanwhile (by a runner that died before noting more)
@@ -874,10 +876,10 @@ mod tests {
     async fn a_part_refused_for_good_is_skipped_and_the_rest_goes_on() {
         let d = dir("skip");
         let path = d.join("i.jsonl");
-        let server = serve(&[422, 201, 201], false);
+        let server = serve(&[422, 200, 200], false);
         let mut t = open(&path, &server);
         t.turn = 1;
-        for _ in 0..8 {
+        for _ in 0..16 {
             t.update(&json!({"sessionUpdate": "x", "text": "y".repeat(200 * 1024)}));
         }
         t.send();
@@ -902,28 +904,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"turn\":4}\n");
         assert_eq!(t.written, 11);
         assert!(read_id(&path).is_some(), "the file has an id");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn a_part_is_cut_by_its_escaped_size_and_ids_are_uuids() {
-        let d = dir("escaped");
-        let path = d.join("t.jsonl");
-        let line = format!("{}\n", "\"".repeat(100 * 1024));
-        std::fs::write(&path, line.repeat(8)).unwrap();
-        let end = (line.len() * 8) as u64;
-        let part = read_part(&path, 0, end).unwrap();
-        assert!(!part.is_empty() && part.ends_with(b"\n"));
-        assert!(escaped_len(&part) <= ESCAPED_MAX, "{}", escaped_len(&part));
-        assert_eq!(
-            escaped_len(&part),
-            serde_json::to_string(std::str::from_utf8(&part).unwrap())
-                .unwrap()
-                .len()
-        );
-        let (a, b) = (new_file_id(), new_file_id());
-        assert_ne!(a, b);
-        assert!(a.len() == 36 && a.as_bytes()[14] == b'4');
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

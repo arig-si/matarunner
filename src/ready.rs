@@ -1,19 +1,11 @@
-//! The runner's own small HTTP endpoint, on `MATARUNNER_LISTEN`: `GET /readyz` is 200 only
-//! while the Station's setup is done and the runner waits for its Work Item, and
-//! `POST /work_item {"id"}` gives it that Work Item.
-//!
-//! As an Agent Substrate actor (`MATARUNNER_WORK_ITEM_FROM`), nothing connects in: Substrate
-//! probes `/readyz` on every wake, and the actor's name, in that file, is `wi-<id>`. The first
-//! probe after setup gives the runner that Work Item, and `/readyz` answers 503 until it has
-//! read it, then 200. Substrate probes every millisecond until it gets 200 and then stops, so a
-//! probe after a quiet spell, by the wall clock that moves on while suspended, is the next
-//! wake: the runner reads its Work Item again and reopens its wake stream. A name without
-//! `wi-` is the golden actor, which answers as a plain runner does.
+//! The readiness endpoint accepts one Work Item assignment. As a Substrate actor it
+//! also reads the assignment file on readiness probes. A quiet spell between probes
+//! marks a resume, during which readiness waits for the runner to refresh the item.
 
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -27,6 +19,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::engine::segment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -54,16 +48,17 @@ impl Phase {
 #[derive(Clone)]
 struct Shared {
     phase: Arc<watch::Sender<Phase>>,
-    item: Arc<Mutex<Option<oneshot::Sender<String>>>>,
-    name_file: Option<PathBuf>,
+    item: Arc<Mutex<Option<oneshot::Sender<Assignment>>>>,
+    assigned_id: Arc<OnceLock<String>>,
+    assignment_file: Option<PathBuf>,
     last_call: Arc<Mutex<Option<SystemTime>>>,
-    wakes: mpsc::UnboundedSender<()>,
+    wakes: mpsc::UnboundedSender<i64>,
 }
 
 pub struct Readiness {
     phase: Arc<watch::Sender<Phase>>,
-    item: Option<oneshot::Receiver<String>>,
-    wakes: Option<mpsc::UnboundedReceiver<()>>,
+    item: Option<oneshot::Receiver<Assignment>>,
+    wakes: Option<mpsc::UnboundedReceiver<i64>>,
 }
 
 /// Sets the runner's phase from another task.
@@ -82,16 +77,25 @@ impl Readiness {
     pub async fn start(
         listen: Option<SocketAddr>,
         work_item_from: Option<PathBuf>,
+        work_item_id: Option<&str>,
     ) -> Result<Self, String> {
         let (phase, _) = watch::channel(Phase::Preparing);
         let phase = Arc::new(phase);
         let (tx, item) = oneshot::channel();
         let (wake_tx, wakes) = mpsc::unbounded_channel();
         if let Some(addr) = listen {
+            let assigned_id = OnceLock::new();
+            let pending = if let Some(id) = work_item_id {
+                let _ = assigned_id.set(id.to_owned());
+                None
+            } else {
+                Some(tx)
+            };
             let shared = Shared {
                 phase: phase.clone(),
-                item: Arc::new(Mutex::new(Some(tx))),
-                name_file: work_item_from,
+                item: Arc::new(Mutex::new(pending)),
+                assigned_id: Arc::new(assigned_id),
+                assignment_file: work_item_from,
                 last_call: Arc::new(Mutex::new(None)),
                 wakes: wake_tx,
             };
@@ -121,7 +125,7 @@ impl Readiness {
     }
 
     /// Later wakes of an actor: each one needs its Work Item read again.
-    pub fn wakes(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
+    pub fn wakes(&mut self) -> Option<mpsc::UnboundedReceiver<i64>> {
         self.wakes.take()
     }
 
@@ -130,8 +134,8 @@ impl Readiness {
         self.phase.send_replace(phase);
     }
 
-    /// Waits for `POST /work_item`.
-    pub async fn work_item(&mut self) -> Result<String, String> {
+    /// Waits for an assignment from the listener or the actor file.
+    pub async fn work_item(&mut self) -> Result<Assignment, String> {
         let rx = self.item.take().ok_or("the Work Item was already taken")?;
         rx.await
             .map_err(|_| "the readiness endpoint stopped before a Work Item came".to_owned())
@@ -149,16 +153,38 @@ async fn readyz(State(s): State<Shared>) -> Response {
     (status, Json(json!({"phase": phase.name()}))).into_response()
 }
 
-/// The actor's Work Item, when this runner is an actor named `wi-<id>`.
-fn actor_item(s: &Shared) -> Option<String> {
-    let name = std::fs::read_to_string(s.name_file.as_ref()?).ok()?;
-    name.trim()
-        .strip_prefix("wi-")
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub id: String,
+    pub run: i64,
 }
 
-/// Whether `/readyz` answers 200 now; for an actor, also starts what a wake needs.
+impl Assignment {
+    fn read(body: &[u8]) -> Option<Self> {
+        let assignment: Self = serde_json::from_slice(body).ok()?;
+        segment(&assignment.id).ok()?;
+        (assignment.run >= 0).then_some(assignment)
+    }
+}
+
+fn actor_item(s: &Shared) -> Option<Assignment> {
+    let bytes = std::fs::read(s.assignment_file.as_ref()?).ok()?;
+    Assignment::read(&bytes)
+}
+
+impl Shared {
+    fn assign(&self, assignment: Assignment) -> bool {
+        let Some(tx) = self.item.lock().unwrap().take() else {
+            return false;
+        };
+        tracing::info!(work_item = %assignment.id, "given its Work Item");
+        let _ = self.assigned_id.set(assignment.id.clone());
+        self.phase.send_replace(Phase::Handshaking);
+        tx.send(assignment).is_ok()
+    }
+}
+
 fn status(s: &Shared, now: SystemTime) -> bool {
     let quiet = {
         let mut last = s.last_call.lock().unwrap();
@@ -167,45 +193,37 @@ fn status(s: &Shared, now: SystemTime) -> bool {
         quiet
     };
     let phase = *s.phase.borrow();
-    let Some(id) = actor_item(s) else {
+    let Some(assignment) = actor_item(s) else {
         return phase == Phase::Waiting;
     };
+    if s.assigned_id.get().is_some_and(|id| *id != assignment.id) {
+        return false;
+    }
     match phase {
         Phase::Preparing | Phase::Handshaking => false,
         Phase::Waiting => {
-            if let Some(tx) = s.item.lock().unwrap().take() {
-                tracing::info!(work_item = %id, "woken as the actor of its Work Item");
-                s.phase.send_replace(Phase::Handshaking);
-                let _ = tx.send(id);
-            }
+            s.assign(assignment);
             false
         }
         Phase::Working if quiet => {
-            tracing::info!(work_item = %id, "woken again");
+            tracing::info!(work_item = %assignment.id, "woken again");
             s.phase.send_replace(Phase::Handshaking);
-            let _ = s.wakes.send(());
+            let _ = s.wakes.send(assignment.run);
             false
         }
         Phase::Working => true,
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkItem {
-    id: String,
-}
-
 async fn work_item(State(s): State<Shared>, body: axum::body::Bytes) -> Response {
     let refuse =
         |status: StatusCode, m: String| (status, Json(json!({"error": m}))).into_response();
-    let w: WorkItem = match serde_json::from_slice(&body) {
-        Ok(w) => w,
-        Err(e) => return refuse(StatusCode::BAD_REQUEST, format!("expected {{\"id\"}}: {e}")),
+    let Some(assignment) = Assignment::read(&body) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "expected an item id and nonnegative run as JSON".into(),
+        );
     };
-    if w.id.trim().is_empty() {
-        return refuse(StatusCode::BAD_REQUEST, "id is empty".into());
-    }
     let phase = *s.phase.borrow();
     if phase != Phase::Waiting {
         return refuse(
@@ -216,14 +234,12 @@ async fn work_item(State(s): State<Shared>, body: axum::body::Bytes) -> Response
             ),
         );
     }
-    let Some(tx) = s.item.lock().unwrap().take() else {
+    if !s.assign(assignment) {
         return refuse(
             StatusCode::CONFLICT,
             "the runner already has its Work Item".into(),
         );
-    };
-    tracing::info!(work_item = %w.id, "given its Work Item");
-    let _ = tx.send(w.id);
+    }
     (
         StatusCode::ACCEPTED,
         Json(json!({"phase": Phase::Working.name()})),
@@ -237,23 +253,25 @@ mod actor_tests {
 
     fn shared(
         name: &str,
+        content: &str,
     ) -> (
         Shared,
-        oneshot::Receiver<String>,
-        mpsc::UnboundedReceiver<()>,
+        oneshot::Receiver<Assignment>,
+        mpsc::UnboundedReceiver<i64>,
         PathBuf,
     ) {
         let dir =
             std::env::temp_dir().join(format!("matarunner-ready-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("actor-name");
-        std::fs::write(&file, format!("{name}\n")).unwrap();
+        let file = dir.join("assignment.json");
+        std::fs::write(&file, content).unwrap();
         let (tx, rx) = oneshot::channel();
         let (wtx, wrx) = mpsc::unbounded_channel();
         let s = Shared {
             phase: Arc::new(watch::channel(Phase::Preparing).0),
             item: Arc::new(Mutex::new(Some(tx))),
-            name_file: Some(file),
+            assigned_id: Arc::new(OnceLock::new()),
+            assignment_file: Some(file),
             last_call: Arc::new(Mutex::new(None)),
             wakes: wtx,
         };
@@ -262,7 +280,7 @@ mod actor_tests {
 
     #[test]
     fn the_golden_actor_is_ready_once_set_up() {
-        let (s, mut rx, _w, dir) = shared("0f3c-template-uid");
+        let (s, mut rx, _w, dir) = shared("template", "0f3c-template-uid");
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         assert!(!status(&s, t));
         s.phase.send_replace(Phase::Waiting);
@@ -276,22 +294,29 @@ mod actor_tests {
 
     #[test]
     fn a_wake_gives_the_work_item_and_a_later_wake_reads_it_again() {
-        let (s, mut rx, mut wakes, dir) = shared("wi-item-1");
+        let (s, mut rx, mut wakes, dir) = shared("assigned", r#"{"id":"item-1","run":1}"#);
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let ms = |n| t0 + Duration::from_millis(n);
         s.phase.send_replace(Phase::Waiting);
         assert!(!status(&s, ms(0)));
-        assert_eq!(rx.try_recv().unwrap(), "item-1");
+        let assignment = rx.try_recv().unwrap();
+        assert_eq!(assignment.id, "item-1");
+        assert_eq!(assignment.run, 1);
         assert!(!status(&s, ms(1)), "503 while the item is read");
         s.phase.send_replace(Phase::Working);
         assert!(status(&s, ms(2)));
         assert!(status(&s, ms(3)), "still the same wake");
         assert!(wakes.try_recv().is_err());
+        std::fs::write(
+            s.assignment_file.as_ref().unwrap(),
+            r#"{"id":"item-1","run":2}"#,
+        )
+        .unwrap();
         assert!(
             !status(&s, ms(60_000)),
             "a probe after a suspend is a new wake"
         );
-        assert!(wakes.try_recv().is_ok());
+        assert_eq!(wakes.try_recv().unwrap(), 2);
         assert!(!status(&s, ms(60_001)));
         s.phase.send_replace(Phase::Working);
         assert!(status(&s, ms(60_002)));

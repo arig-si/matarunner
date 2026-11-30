@@ -1,20 +1,6 @@
-//! The session's actuals, reported to Matara through floor-services at every change
-//! (ADR-0023): the runner is the source of truth on its session, and Matara must never know
-//! less of it than the runner does.
-//!
-//! Reports go in the background, so a turn never waits on one. The newest status replaces any
-//! older one not yet taken; a report that fails in transit, or that floor-services answers
-//! with 502 or another failure, is sent again after 1 s, doubling to at most 30 s. A 409 says
-//! the run moved on (the operator started or woke the actor since the runner read it): the
-//! runner reads `/agent` again and reports again with the new `run`; it never drops the report.
-//! A 404 is a floor-services without the route: logged once, and the runner carries on as
-//! before.
-
+//! Reports the latest Session status to the engine for the assigned run.
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -22,8 +8,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    floor::{FloorServices, ReportError},
-    heartbeat::Heartbeat,
+    engine::{Engine, ReportError},
     transcript,
 };
 
@@ -31,10 +16,6 @@ use crate::{
 const REASON_MAX: usize = 2000;
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
-/// How many 409s in a row, with `/agent` showing the same run each time, before a report is
-/// dropped: Matara will not take it, and a newer status still goes out.
-const STALE_TRIES: u32 = 5;
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     /// A turn is in flight, or about to be sent.
@@ -71,8 +52,8 @@ impl Status {
         }
     }
 
-    /// Matara's `PUT /work_items/{id}/session` body.
-    pub fn body(&self, run: Option<i64>) -> Value {
+    /// Matara's `PUT /rest/v1/items/{id}/session` body.
+    pub fn body(&self, run: i64) -> Value {
         let mut b = Map::new();
         b.insert("status".into(), json!(self.name()));
         let mut put = |k: &str, v: Value| {
@@ -124,9 +105,7 @@ impl Status {
                 }
             }
         }
-        if let Some(run) = run {
-            b.insert("run".into(), json!(run));
-        }
+        b.insert("run".into(), json!(run));
         Value::Object(b)
     }
 }
@@ -142,7 +121,6 @@ fn clip(s: &str) -> String {
 #[derive(Debug, Clone, Default)]
 struct Want {
     status: Option<Status>,
-    run: Option<i64>,
     /// Goes up with each change that must reach Matara.
     seq: u64,
 }
@@ -155,25 +133,17 @@ pub struct Reporter {
     done: watch::Receiver<u64>,
     /// When the runner first reported that it gave up.
     gave_up_at: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    /// Told each run learned, so the heartbeat carries it too.
-    heartbeat: Heartbeat,
 }
 
 impl Reporter {
-    pub fn start(floor: FloorServices, run: Option<i64>, heartbeat: Heartbeat) -> Self {
-        heartbeat.saw(run);
-        let (want, _) = watch::channel(Want {
-            run,
-            ..Want::default()
-        });
-        let want = Arc::new(want);
+    pub fn start(floor: Engine) -> Self {
+        let (want, pending) = watch::channel(Want::default());
         let (done_tx, done) = watch::channel(0);
-        tokio::spawn(deliver(floor, want.clone(), done_tx, heartbeat.clone()));
+        tokio::spawn(deliver(floor, pending, done_tx));
         Reporter {
-            want,
+            want: Arc::new(want),
             done,
             gave_up_at: Arc::default(),
-            heartbeat,
         }
     }
 
@@ -196,21 +166,6 @@ impl Reporter {
                 return false;
             }
             w.seq += 1;
-            true
-        });
-    }
-
-    /// The `run` of `/agent`, as just read: a new one reports the current status again.
-    pub fn saw(&self, run: Option<i64>) {
-        self.heartbeat.saw(run);
-        self.want.send_if_modified(|w| {
-            if run.is_none() || w.run == run {
-                return false;
-            }
-            w.run = run;
-            if w.status.is_some() {
-                w.seq += 1;
-            }
             true
         });
     }
@@ -254,17 +209,8 @@ impl Reporter {
     }
 }
 
-async fn deliver(
-    floor: FloorServices,
-    tx: Arc<watch::Sender<Want>>,
-    done: watch::Sender<u64>,
-    heartbeat: Heartbeat,
-) {
-    let mut want = tx.subscribe();
-    let absent_logged = AtomicBool::new(false);
+async fn deliver(floor: Engine, mut want: watch::Receiver<Want>, done: watch::Sender<u64>) {
     let mut backoff = FIRST_BACKOFF;
-    // 409s for the `seq` they were for, with the run unchanged.
-    let mut stale = (0, 0);
     loop {
         let w = want.borrow_and_update().clone();
         let Some(status) = w.status.filter(|_| w.seq > *done.borrow()) else {
@@ -273,53 +219,24 @@ async fn deliver(
             }
             continue;
         };
-        let failed = match floor.session(&status.body(w.run)).await {
+        let run = floor.run();
+        let failed = match floor.session(&status.body(run)).await {
             Ok(()) => {
-                tracing::info!(status = status.name(), run = ?w.run, "reported the session");
+                tracing::info!(status = status.name(), run, "reported the session");
                 done.send_replace(w.seq);
                 backoff = FIRST_BACKOFF;
                 continue;
             }
-            Err(ReportError::Absent(e)) => {
-                if !absent_logged.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(error = %e, "floor-services takes no session reports; carrying on without them");
-                }
+            Err(ReportError::Unauthorized(e)) => {
+                tracing::error!(error = %e, "the engine refused the runner credential for Session reports");
                 done.send_replace(w.seq);
-                continue;
+                return;
             }
             Err(ReportError::Refused(e)) => {
                 tracing::error!(status = status.name(), error = %e, "the session report was refused");
                 done.send_replace(w.seq);
+                backoff = FIRST_BACKOFF;
                 continue;
-            }
-            Err(ReportError::Moved(e)) => {
-                tracing::info!(status = status.name(), run = ?w.run, error = %e, "the run moved on; reading the Work Item again");
-                match floor.agent().await {
-                    Ok(a) if a.run().is_some() && a.run() != w.run => {
-                        heartbeat.saw(a.run());
-                        tx.send_modify(|w| {
-                            w.run = a.run();
-                            w.seq += 1;
-                        });
-                        backoff = FIRST_BACKOFF;
-                        continue;
-                    }
-                    Ok(_) => {
-                        stale = if stale.0 == w.seq {
-                            (w.seq, stale.1 + 1)
-                        } else {
-                            (w.seq, 1)
-                        };
-                        if stale.1 >= STALE_TRIES {
-                            tracing::error!(status = status.name(), run = ?w.run, tries = STALE_TRIES, "Matara refuses the report for its run, and /agent shows no other; dropping it");
-                            done.send_replace(w.seq);
-                            backoff = FIRST_BACKOFF;
-                            continue;
-                        }
-                        "the run is unchanged".to_owned()
-                    }
-                    Err(e) => e,
-                }
             }
             Err(ReportError::Retry(e)) => e,
         };
@@ -346,10 +263,10 @@ mod tests {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_000_000);
         let until = transcript::rfc3339_of(at);
         assert_eq!(
-            Status::Working { turn: 3 }.body(Some(4)),
+            Status::Working { turn: 3 }.body(4),
             json!({"status": "working", "turn": 3, "run": 4})
         );
-        assert_eq!(Status::Idle.body(None), json!({"status": "idle"}));
+        assert_eq!(Status::Idle.body(0), json!({"status": "idle", "run": 0}));
         assert_eq!(
             Status::Waiting {
                 waiting_for: "model_account".into(),
@@ -357,7 +274,7 @@ mod tests {
                 reason: "429 usage limit".into(),
                 turn: 7
             }
-            .body(Some(1)),
+            .body(1),
             json!({"status": "waiting", "waiting_for": "model_account", "until": until, "reason": "429 usage limit", "turn": 7, "run": 1})
         );
         assert_eq!(
@@ -368,7 +285,7 @@ mod tests {
                 retries: 2,
                 turn: 7
             }
-            .body(Some(1)),
+            .body(1),
             json!({"status": "retrying", "until": until, "retry": 1, "retries": 2, "turn": 7, "run": 1})
         );
         assert_eq!(
@@ -376,15 +293,15 @@ mod tests {
                 reason: String::new(),
                 turn: Some(0)
             }
-            .body(None),
-            json!({"status": "gave_up", "reason": "gave up"}),
+            .body(0),
+            json!({"status": "gave_up", "reason": "gave up", "run": 0}),
             "a reason is required, a turn of 0 is none"
         );
         let long = Status::GaveUp {
             reason: "x".repeat(3000),
             turn: None,
         }
-        .body(None);
+        .body(0);
         assert_eq!(long["reason"].as_str().unwrap().chars().count(), REASON_MAX);
     }
 }

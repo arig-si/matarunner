@@ -60,19 +60,19 @@ pub struct RemoteAcp {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub floor_services_url: String,
+    pub engine_url: String,
+    pub runner_token: Secret,
+    pub run: Option<i64>,
     pub station_id: String,
     pub work_item_id: Option<String>,
     pub listen: Option<SocketAddr>,
-    /// As an Agent Substrate actor: the file holding the actor's name. A probe of
-    /// `/readyz` on an actor named `wi-<id>` gives it its Work Item, and a later
-    /// wake reads the item again.
+    /// Agent Substrate's assignment file, read on a readiness probe.
     pub work_item_from: Option<PathBuf>,
     pub home: PathBuf,
     pub workdir: PathBuf,
     pub log_format: String,
     pub poll: Duration,
-    /// How often the runner tells Matara it is alive, through floor-services.
+    /// How often the runner sends its direct heartbeat.
     pub heartbeat: Duration,
     /// How a turn the harness failed is retried.
     pub retry: crate::retry::Policy,
@@ -82,7 +82,13 @@ pub struct Config {
     pub remote_acp: RemoteAcp,
 }
 
-pub const CREDENTIALS: [&str; 8] = [
+pub const RUNNER_TOKEN: &str = "MATARUNNER_RUNNER_TOKEN";
+
+const RUNNER_TOKEN_FILE: &str = "MATARUNNER_RUNNER_TOKEN_FILE";
+
+pub const CREDENTIALS: [&str; 10] = [
+    RUNNER_TOKEN,
+    RUNNER_TOKEN_FILE,
     "MATARUNNER_MODEL_PROXY_KEY",
     "MATARUNNER_REMOTE_ACP_SECRET",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -102,14 +108,29 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
             String::new()
         })
     };
-    let floor_services_url = required(
-        "MATARUNNER_FLOOR_SERVICES_URL",
-        "the base URL of the Floor's floor-services",
-    )
-    .trim_end_matches('/')
-    .to_owned();
+    let engine_url = required("MATARUNNER_ENGINE_URL", "the HTTP(S) origin of the engine");
     let station_id = required("MATARUNNER_STATION_ID", "the Station this runner works for");
+    let token_file = required(RUNNER_TOKEN_FILE, "a file containing the Work Item bearer");
+    let mut runner_token = Secret(String::new());
+    if !token_file.is_empty() {
+        match std::fs::read_to_string(token_file) {
+            Ok(token) if !token.trim().is_empty() => runner_token = Secret(token.trim().to_owned()),
+            _ => errors.push(format!(
+                "{RUNNER_TOKEN_FILE} must name a readable, nonempty token file"
+            )),
+        }
+    }
     let work_item_id = var("MATARUNNER_WORK_ITEM_ID");
+    let raw_run = var("MATARUNNER_RUN");
+    let run = raw_run
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|run| *run >= 0);
+    if run.is_none()
+        && (raw_run.is_some() || work_item_id.is_some() || var("MATARUNNER_LISTEN").is_none())
+    {
+        errors.push("MATARUNNER_RUN must be the nonnegative run assigned at launch".into());
+    }
     let listen = var("MATARUNNER_LISTEN").and_then(|v| {
         v.parse::<SocketAddr>()
             .map_err(|_| {
@@ -139,12 +160,25 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
     if !home.is_absolute() {
         errors.push("MATARUNNER_HOME must be an absolute path".into());
     }
-    if !floor_services_url.is_empty()
-        && !(floor_services_url.starts_with("http://")
-            || floor_services_url.starts_with("https://"))
-    {
-        errors.push("MATARUNNER_FLOOR_SERVICES_URL must be an http or https URL".into());
-    }
+    let engine_url = match reqwest::Url::parse(&engine_url) {
+        Ok(url)
+            if matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none() =>
+        {
+            url.origin().ascii_serialization()
+        }
+        _ => {
+            if !engine_url.is_empty() {
+                errors.push("MATARUNNER_ENGINE_URL must be an HTTP(S) origin".into());
+            }
+            engine_url
+        }
+    };
     let workdir = match var("MATARUNNER_WORKDIR") {
         Some(d) => PathBuf::from(d),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
@@ -244,7 +278,9 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
         }
     };
     let config = Config {
-        floor_services_url,
+        engine_url,
+        runner_token,
+        run,
         station_id,
         work_item_id,
         listen,
@@ -281,18 +317,33 @@ mod tests {
     use super::*;
 
     fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        static TOKEN_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let token_file = TOKEN_FILE.get_or_init(|| {
+            let path =
+                std::env::temp_dir().join(format!("matarunner-config-{}", std::process::id()));
+            std::fs::write(&path, "test-token\n").unwrap();
+            path
+        });
         let map: BTreeMap<String, String> = pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        move |k| map.get(k).cloned()
+        move |k| {
+            map.get(k).cloned().or_else(|| match k {
+                RUNNER_TOKEN_FILE => Some(token_file.to_str().unwrap().into()),
+                "MATARUNNER_RUN" => Some("0".into()),
+                _ => None,
+            })
+        }
     }
 
     #[test]
-    fn requires_floor_services_the_station_and_a_way_to_its_work_item() {
-        let errors = from_vars(vars(&[])).unwrap_err();
+    fn requires_engine_the_station_and_a_way_to_its_work_item() {
+        let errors = from_vars(|_| None).unwrap_err();
         for name in [
-            "MATARUNNER_FLOOR_SERVICES_URL",
+            "MATARUNNER_ENGINE_URL",
+            RUNNER_TOKEN_FILE,
+            "MATARUNNER_RUN",
             "MATARUNNER_STATION_ID",
             "MATARUNNER_WORK_ITEM_ID or MATARUNNER_LISTEN",
         ] {
@@ -302,7 +353,7 @@ mod tests {
             );
         }
         let c = from_vars(vars(&[
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_STATION_ID", "s1"),
             ("MATARUNNER_LISTEN", "127.0.0.1:8080"),
             ("HOME", "/home/node"),
@@ -312,7 +363,7 @@ mod tests {
         assert_eq!(c.listen, Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(c.home, PathBuf::from("/home/node/.matarunner"));
         let errors = from_vars(vars(&[
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_STATION_ID", "s1"),
             ("MATARUNNER_LISTEN", "8080"),
         ]))
@@ -323,11 +374,11 @@ mod tests {
     #[test]
     fn reads_credentials_and_prices_without_showing_secrets() {
         let c = from_vars(vars(&[
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs/"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example/"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
             ("MATARUNNER_WORKDIR", "/work"),
-            ("MATARUNNER_MODEL_PROXY_URL", "http://proxy:8317/"),
+            ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.example:8317/"),
             ("MATARUNNER_MODEL_PROXY_KEY", "cpk-key"),
             ("MATARUNNER_REMOTE_ACP_SECRET", "s3cret"),
             (
@@ -336,10 +387,11 @@ mod tests {
             ),
         ]))
         .unwrap();
-        assert_eq!(c.floor_services_url, "http://fs");
+        assert_eq!(c.engine_url, "http://engine.example");
+        assert_eq!(c.runner_token.expose(), "test-token");
         assert_eq!(c.codex.prices["m"].cached_input, Some(0.125));
         let proxy = c.model_proxy.as_ref().unwrap();
-        assert_eq!(proxy.url, "http://proxy:8317");
+        assert_eq!(proxy.url, "http://proxy.example:8317");
         assert_eq!(proxy.key.expose(), "cpk-key");
         let shown = format!("{c:?}");
         assert!(
@@ -351,10 +403,10 @@ mod tests {
     #[test]
     fn wants_both_halves_of_the_model_proxy() {
         let errors = from_vars(vars(&[
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
-            ("MATARUNNER_MODEL_PROXY_URL", "http://proxy"),
+            ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.example"),
         ]))
         .unwrap_err();
         assert!(errors[0].contains("go together"), "{errors:?}");
@@ -363,7 +415,7 @@ mod tests {
     #[test]
     fn polls_every_minute_unless_told_otherwise() {
         let base = [
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
         ];
@@ -389,7 +441,7 @@ mod tests {
     #[test]
     fn beats_every_five_seconds_unless_told_otherwise() {
         let base = [
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
         ];
@@ -415,7 +467,7 @@ mod tests {
     #[test]
     fn retries_failed_turns_by_default_and_as_told() {
         let base = [
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
         ];
@@ -459,7 +511,7 @@ mod tests {
     #[test]
     fn prices_the_codex_models_without_any_setting() {
         let c = from_vars(vars(&[
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
         ]))
@@ -477,7 +529,7 @@ mod tests {
     #[test]
     fn refuses_a_bad_price_table() {
         let errors = from_vars(vars(&[
-            ("MATARUNNER_FLOOR_SERVICES_URL", "http://fs"),
+            ("MATARUNNER_ENGINE_URL", "http://engine.example"),
             ("MATARUNNER_WORK_ITEM_ID", "w1"),
             ("MATARUNNER_STATION_ID", "s1"),
             ("MATARUNNER_CODEX_PRICES", r#"{"m": {"input": 1}}"#),

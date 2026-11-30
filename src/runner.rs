@@ -1,5 +1,6 @@
 use std::{
-    path::PathBuf,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -12,21 +13,23 @@ use agent_client_protocol::{
     v1::{
         ActiveSession, ConnectionTo, SessionMessage,
         schema::{
-            AuthenticateRequest, CancelNotification, ContentBlock, ContentChunk, Implementation,
-            InitializeRequest, InitializeResponse, McpServer as McpServerDecl, McpServerHttp,
-            NewSessionRequest, PermissionOptionKind, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigSelectOptions, SessionConfigValueId, SessionNotification, SessionUpdate,
-            SetSessionConfigOptionRequest, StopReason, SystemPrompt, TextContent,
+            AuthenticateRequest, CancelNotification, ContentBlock, ContentChunk, HttpHeader,
+            Implementation, InitializeRequest, InitializeResponse, McpServer as McpServerDecl,
+            McpServerHttp, NewSessionRequest, PermissionOptionKind, RequestPermissionOutcome,
+            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+            SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId,
+            SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+            SystemPrompt, TextContent,
         },
     },
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    config::Config,
-    floor::{Agent as Assignment, FloorServices, Profile, StationServices, Woken},
+    config::{Config, Secret},
+    engine::{self, Agent as Assignment, Engine, Profile, StationApi, Woken},
     harness::{self, Harness, SystemPromptRoute, Tools, codex},
     heartbeat::Heartbeat,
     prompt,
@@ -40,21 +43,19 @@ use crate::{
 };
 
 pub async fn run(config: Config) -> Result<(), String> {
-    let mut ready = Readiness::start(config.listen, config.work_item_from.clone()).await?;
-    // From the moment it knows its Work Item until it exits, the runner beats to Matara through
-    // floor-services (`heartbeat`) and holds the item's wake stream open. With the id in the
-    // environment that moment is now, before Skills are prepared (which can take minutes): the
-    // beat says only that the runner is alive. It reports nothing about the session, and the
-    // session starts where it did. What arrives on the stream meanwhile is kept in `Woken` and
-    // is not acted on: the session marks it read and reads the Work Item afresh before its first
-    // turn, so whatever happened is seen there (a cancel stays set and is checked at the start).
-    let mut early = match config.work_item_id.as_deref() {
-        Some(id) => Some(connect(&config, id)?),
+    let mut ready = Readiness::start(
+        config.listen,
+        config.work_item_from.clone(),
+        config.work_item_id.as_deref(),
+    )
+    .await?;
+    // Start the heartbeat and wake stream as soon as the item is known, even during Skill setup.
+    let http = engine::client(&config.runner_token)?;
+    let early = match config.work_item_id.as_deref().zip(config.run) {
+        Some((id, run)) => Some(connect(http.clone(), &config, id, run)?),
         None => None,
     };
-    // Setup needs only the Station and its Revision: anything read here is shared by every
-    // runner made from a snapshot taken once it is done.
-    let station = StationServices::new(&config.floor_services_url, &config.station_id)?;
+    let station = StationApi::new(http.clone(), &config.engine_url, &config.station_id)?;
     // A cancel that arrives on the stream meanwhile ends the runner at once: there is nothing
     // to work on, so the Skills are not waited for and no session is started or reported.
     let mut cancelled = early.as_ref().map(|c| c.wakes.clone());
@@ -73,23 +74,23 @@ pub async fn run(config: Config) -> Result<(), String> {
         None => preparing.await?,
     };
     ready.set(Phase::Waiting);
-    // An actor learns its Work Item only now, on POST /work_item, and connects then.
+    // With no fixed item, wait for the listener or the actor file to supply it.
     let Connected {
-        floor,
+        engine,
         wakes,
         reopen,
         heartbeat,
-    } = match early.take() {
+    } = match early {
         Some(c) => c,
         None => {
             tracing::info!("waiting for the Work Item on POST /work_item");
-            let id = ready.work_item().await?;
-            connect(&config, &id)?
+            let assignment = ready.work_item().await?;
+            connect(http, &config, &assignment.id, assignment.run)?
         }
     };
     // `_held` keeps the stream open through the give-up report below.
     let _held = wakes.clone();
-    let assignment = floor.agent().await?;
+    let mut assignment = engine.agent().await?;
     if assignment.station.id != config.station_id {
         return Err(format!(
             "Work Item {} is supplied by the Station {} ({}), not by the Station {} this runner was set up for",
@@ -99,14 +100,20 @@ pub async fn run(config: Config) -> Result<(), String> {
             config.station_id
         ));
     }
+    if finished(&assignment) {
+        return Ok(());
+    }
+    engine
+        .localize_files(&mut assignment, &config.home.join("inputs"))
+        .await?;
     // The session's actuals go to Matara from here on; whatever ends the runner early is
     // reported as a give-up, and waited on a little, before it exits.
-    let reporter = Reporter::start(floor.clone(), assignment.run(), heartbeat.clone());
+    let reporter = Reporter::start(engine.clone());
     let r = work_on(
         config,
         ready,
         installed,
-        floor,
+        engine,
         assignment,
         reporter.clone(),
         (wakes, reopen, heartbeat),
@@ -119,23 +126,27 @@ pub async fn run(config: Config) -> Result<(), String> {
     r
 }
 
-/// The runner once it knows its Work Item: its floor-services, its wake stream (and what
-/// opens it again after a resume), and its heartbeat.
+/// Engine connections for the assigned Work Item.
 struct Connected {
-    floor: FloorServices,
+    engine: Engine,
     wakes: watch::Receiver<Woken>,
     reopen: Arc<Notify>,
     heartbeat: Heartbeat,
 }
 
 /// Starts the heartbeat and opens the Work Item's wake stream; both last until the runner exits.
-fn connect(config: &Config, work_item_id: &str) -> Result<Connected, String> {
-    let floor = FloorServices::new(&config.floor_services_url, work_item_id)?;
-    let heartbeat = Heartbeat::start(floor.clone(), config.heartbeat);
+fn connect(
+    http: reqwest::Client,
+    config: &Config,
+    work_item_id: &str,
+    run: i64,
+) -> Result<Connected, String> {
+    let engine = Engine::new(http, &config.engine_url, work_item_id, run)?;
+    let heartbeat = Heartbeat::start(engine.clone(), config.heartbeat);
     let reopen = Arc::new(Notify::new());
-    let wakes = floor.wakes_reopened_by("", reopen.clone());
+    let wakes = engine.wakes_reopened_by(reopen.clone());
     Ok(Connected {
-        floor,
+        engine,
         wakes,
         reopen,
         heartbeat,
@@ -150,7 +161,7 @@ async fn work_on(
     config: Config,
     ready: Readiness,
     installed: skills::Installed,
-    floor: FloorServices,
+    engine: Engine,
     assignment: Assignment,
     reporter: Reporter,
     (wakes, reopen, heartbeat): (watch::Receiver<Woken>, Arc<Notify>, Heartbeat),
@@ -164,7 +175,7 @@ async fn work_on(
             .home
             .join("transcripts")
             .join(format!("{work_item_id}.jsonl")),
-        floor.clone(),
+        engine.clone(),
     );
     // An actor's later wakes: its connections did not survive the suspend, so beat at once
     // (a suspended actor beats no more, and Matara is waiting to hear from it again), reopen the
@@ -172,22 +183,20 @@ async fn work_on(
     if let Some(mut wakes) = ready.wakes()
         && config.work_item_from.is_some()
     {
-        let (floor, phase, reopen, reporter) = (
-            floor.clone(),
+        let (engine, phase, reopen, reporter) = (
+            engine.clone(),
             ready.setter(),
             reopen.clone(),
             reporter.clone(),
         );
         tokio::spawn(async move {
-            while wakes.recv().await.is_some() {
+            while let Some(run) = wakes.recv().await {
+                engine.resume_run(run);
                 heartbeat.now();
                 reopen.notify_one();
                 loop {
-                    match floor.agent().await {
-                        // The operator gave the actor a new run with the wake: the session is
-                        // reported again with it.
-                        Ok(a) => {
-                            reporter.saw(a.run());
+                    match engine.agent().await {
+                        Ok(_) => {
                             reporter.again();
                             break;
                         }
@@ -207,7 +216,13 @@ async fn work_on(
             assignment.work_item_id, assignment.station.name
         )
     })?;
-    let harness = harness::for_profile(&profile, &config, &installed)?;
+    let harness = harness::for_profile(
+        &profile,
+        &config,
+        &installed,
+        &work_item_id,
+        &engine.mcp_url(),
+    )?;
     let has = if harness.takes_skills {
         installed.names.clone()
     } else {
@@ -243,6 +258,7 @@ async fn work_on(
     } = harness;
     let session = Session {
         harness: name,
+        runner_token: config.runner_token.clone(),
         authenticate,
         session_options,
         session_meta,
@@ -257,7 +273,7 @@ async fn work_on(
             },
         ),
         transcript,
-        floor,
+        engine,
         assignment,
         profile,
         system,
@@ -335,6 +351,7 @@ fn approve(r: RequestPermissionRequest) -> RequestPermissionResponse {
 
 struct Session {
     harness: &'static str,
+    runner_token: Secret,
     authenticate: Option<&'static str>,
     session_options: Vec<(&'static str, &'static str)>,
     session_meta: Option<serde_json::Map<String, serde_json::Value>>,
@@ -343,7 +360,7 @@ struct Session {
     system_prompt: SystemPromptRoute,
     meter: Meter,
     transcript: Transcript,
-    floor: FloorServices,
+    engine: Engine,
     assignment: Assignment,
     profile: Profile,
     system: String,
@@ -355,6 +372,35 @@ struct Session {
     acted: bool,
     reporter: Reporter,
     wakes: watch::Receiver<Woken>,
+}
+
+/// The item-local link to the harness's native conversation. Record the turn
+/// before dispatch, because a runner killed mid-turn may have no transcript for it.
+#[derive(Deserialize, Serialize)]
+struct Conversation {
+    harness: String,
+    id: String,
+    turn: u64,
+    unfinished: bool,
+}
+
+impl Conversation {
+    fn read(path: &Path, harness: &str) -> Result<Option<Self>, String> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        let saved: Self = serde_json::from_str(&content)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Ok((saved.harness == harness).then_some(saved))
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let content = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        transcript::write_atomic(path, &content)
+            .map_err(|e| format!("cannot save conversation at {}: {e}", path.display()))
+    }
 }
 
 /// After a failed turn: send it again, or stop, the item being finished meanwhile.
@@ -421,61 +467,113 @@ impl Session {
         if in_session {
             req = req.system_prompt(SystemPrompt::new(vec![text(self.system.clone())]));
         }
-        let builder = match self.tools {
-            Tools::Http => {
-                req = req.mcp_servers(vec![McpServerDecl::Http(McpServerHttp::new(
-                    prompt::TOOLS_SERVER,
-                    self.floor.mcp_url(),
-                ))]);
-                cx.build_session_from(req)
-                    .block_task()
-                    .start_session()
-                    .await
+        if matches!(self.tools, Tools::ClaudeHttp) {
+            req = req.mcp_servers(vec![McpServerDecl::Http(
+                McpServerHttp::new(prompt::TOOLS_SERVER, self.engine.mcp_url()).headers(vec![
+                    HttpHeader::new(
+                        "Authorization",
+                        format!("Bearer {}", self.runner_token.expose()),
+                    ),
+                ]),
+            )]);
+        }
+        let local = !matches!(self.tools, Tools::OverAcp);
+        let can_resume = local
+            && init
+                .agent_capabilities
+                .session_capabilities
+                .resume
+                .is_some();
+        let path = self.transcript.path().with_extension("session.json");
+        let saved = if local {
+            Conversation::read(&path, h)?
+        } else {
+            None
+        };
+        let mut restored = None;
+        if let Some(saved) = &saved {
+            if !can_resume {
+                return Err(format!(
+                    "the {h} harness does not declare sessionCapabilities.resume"
+                ));
             }
-            Tools::OverAcp => {
-                let relay = Relay::new(self.floor.http(), self.floor.mcp_url());
-                cx.build_session_from(req)
+            let mut resume = ResumeSessionRequest::new(saved.id.clone(), req.cwd.clone())
+                .mcp_servers(req.mcp_servers.clone())
+                .system_prompt(req.system_prompt.clone());
+            resume.meta = req.meta.clone();
+            match cx
+                .resume_session_from(resume)
+                .block_task()
+                .start_session()
+                .await
+            {
+                Ok(setup) => restored = Some(setup),
+                Err(e) if harness::session_missing(h, &e, &saved.id) => {
+                    tracing::warn!(session = %saved.id, "the harness has no saved conversation; starting a new session");
+                }
+                Err(e) => return Err(format!("the {h} harness refused session/resume: {e}")),
+            }
+        }
+        let resumed = restored.is_some();
+        let (mut session, options) = if let Some(setup) = restored {
+            tracing::info!(session = %setup.session.session_id(), "session resumed");
+            (setup.session, setup.response.config_options)
+        } else {
+            let builder = cx.build_session_from(req);
+            let setup = if matches!(self.tools, Tools::OverAcp) {
+                let relay = Relay::new(self.engine.http(), self.engine.mcp_url());
+                builder
                     .with_mcp_server(McpServer::new_service(prompt::TOOLS_SERVER, relay, NullRun))
                     .map_err(|e| format!("cannot serve the work item tools over ACP: {e}"))?
                     .block_task()
                     .start_session()
                     .await
+            } else {
+                builder.block_task().start_session().await
             }
+            .map_err(|e| format!("the {h} harness refused session/new: {e}"))?;
+            tracing::info!(session = %setup.session.session_id(), system_prompt_in = if in_session { "session" } else { "first turn" }, "session started");
+            (setup.session, setup.response.config_options)
         };
-        let setup = builder.map_err(|e| format!("the {h} harness refused session/new: {e}"))?;
-        let mut session = setup.session;
-        tracing::info!(session = %session.session_id(), system_prompt_in = if in_session { "session" } else { "first turn" }, "session started");
-        self.transcript
-            .set_session(&session.session_id().to_string());
+        let id = session.session_id().to_string();
+        self.transcript.set_session(&id);
         tracing::info!(transcript = %self.transcript.path().display(), "keeping the session's transcript");
-        self.configure(
-            cx,
-            &session,
-            setup.response.config_options.unwrap_or_default(),
-        )
-        .await?;
+        self.configure(cx, &session, options.unwrap_or_default())
+            .await?;
         self.wakes.mark_unchanged();
-        let a = self.assignment_now().await?;
-        if finished(&a) {
+        let mut assignment = self.engine.agent().await?;
+        if finished(&assignment) {
             return Ok(());
         }
-        let mut blocks = Vec::new();
-        if !in_session {
-            blocks.push(text(self.system.clone()));
-        }
-        if !self.load.is_empty() {
-            tracing::info!(skills = ?self.load, "asking the agent to load its skills first");
-            blocks.push(text(prompt::load_skills(&self.load)));
-        }
-        if self.assignment.state == "in_handoff" {
-            blocks.push(text(prompt::handoff(&self.assignment)));
-        } else {
-            blocks.push(text(prompt::first_turn(&self.assignment)));
-        }
-        // after the last turn of an earlier runner of this item, if there was one
-        let mut turn = self.transcript.last_turn() + 1;
+        // The item's inputs are fixed at creation. Keep the local paths from startup.
+        assignment.attachments = std::mem::take(&mut self.assignment.attachments);
+        self.assignment = assignment;
+        let last_turn = self
+            .transcript
+            .last_turn()
+            .max(saved.as_ref().map_or(0, |s| s.turn));
+        let mut turn = last_turn + 1;
+        let mut conversation = Conversation {
+            harness: h.to_owned(),
+            id,
+            turn: last_turn,
+            unfinished: false,
+        };
+        let mut blocks = match saved.filter(|_| resumed) {
+            Some(saved) if saved.unfinished => vec![text(prompt::RESUME_INTERRUPTED)],
+            Some(_) => match self.next(cx).await? {
+                Some(t) => vec![text(t)],
+                None => return Ok(()),
+            },
+            None => self.first_prompt(in_session),
+        };
         let mut tries = Tries::default();
         loop {
+            if can_resume {
+                conversation.turn = turn;
+                conversation.unfinished = true;
+                conversation.save(&path)?;
+            }
             tracing::info!(turn, "turn started");
             self.transcript.turn = turn;
             self.transcript.attempt = self.assignment.attempt;
@@ -489,7 +587,7 @@ impl Session {
             });
             // In the background: a transcript that cannot be sent never holds up the turn.
             self.transcript.send();
-            match self.floor.usage(&usage).await {
+            match self.engine.spend(&usage).await {
                 Ok(r) => {
                     tracing::info!(turn, cost_usd = usage.cost_usd, estimate = usage.estimate, input_tokens = usage.input_tokens, output_tokens = usage.output_tokens, filed = %r["filed"], spend_report = %r["spend_report_id"], "Spend Report for the turn")
                 }
@@ -511,6 +609,10 @@ impl Session {
                     Again::Stop => return Ok(()),
                 },
             };
+            if can_resume {
+                conversation.unfinished = false;
+                conversation.save(&path)?;
+            }
             tries = Tries::default();
             tracing::info!(turn, stop_reason = ?stop, "turn ended");
             blocks = match self.next(cx).await? {
@@ -521,11 +623,28 @@ impl Session {
         }
     }
 
+    fn first_prompt(&self, in_session: bool) -> Vec<ContentBlock> {
+        let mut blocks = Vec::new();
+        if !in_session {
+            blocks.push(text(self.system.clone()));
+        }
+        if !self.load.is_empty() {
+            tracing::info!(skills = ?self.load, "asking the agent to load its skills first");
+            blocks.push(text(prompt::load_skills(&self.load)));
+        }
+        if self.assignment.state == "in_handoff" {
+            blocks.push(text(prompt::handoff(&self.assignment)));
+        } else {
+            blocks.push(text(prompt::first_turn(&self.assignment)));
+        }
+        blocks
+    }
+
     fn check(&self, init: &InitializeResponse) -> Result<bool, String> {
         let h = self.harness;
         let caps = &init.agent_capabilities;
         match self.tools {
-            Tools::Http if !caps.mcp_capabilities.http => {
+            Tools::ClaudeHttp if !caps.mcp_capabilities.http => {
                 return Err(format!(
                     "the {h} harness does not declare mcpCapabilities.http, so it cannot reach the work item tools"
                 ));
@@ -666,9 +785,9 @@ impl Session {
     /// Waits until `until` by the wall clock, which goes on while the runner is suspended:
     /// `false` when the item is accepted or cancelled meanwhile. The time is read again at
     /// each wake (a resume after a suspend is one) and at least each poll, and the turn goes
-    /// at once when it is up. The Work Item is read at the start and after a wake that is not
-    /// yet due, and that wake reports the status again. A read that fails is logged and tried
-    /// again at the next poll or wake: floor-services being down does not end the wait.
+    /// at once when it is up. The Work Item is read at the start and on each wake or poll
+    /// before the deadline. A wake also reports the status again. A read that fails is logged and tried
+    /// again at the next poll or wake: the engine being down does not end the wait.
     /// Something new in the inbox does not end the wait: the turn sent again takes it in.
     async fn wait_until(
         &mut self,
@@ -676,21 +795,17 @@ impl Session {
         until: SystemTime,
     ) -> Result<bool, String> {
         let mut read = true;
-        let mut unread = false;
         loop {
             if read {
                 self.wakes.mark_unchanged();
-                match self.floor.agent().await {
+                match self.engine.agent().await {
                     Ok(a) => {
-                        unread = false;
-                        self.reporter.saw(a.run());
                         self.assignment = a.clone();
                         if finished(&a) {
                             return Ok(false);
                         }
                     }
                     Err(e) => {
-                        unread = true;
                         tracing::warn!(error = %e, "while waiting: cannot read the Work Item; trying again at the next poll");
                     }
                 }
@@ -713,7 +828,7 @@ impl Session {
                         self.reporter.again();
                     }
                 }
-                () = tokio::time::sleep(left.min(self.poll)) => read = unread,
+                () = tokio::time::sleep(left.min(self.poll)) => read = until > SystemTime::now(),
                 () = cx.incoming_closed() => return Err(format!("the {} harness closed the connection while waiting", self.harness)),
             }
         }
@@ -828,8 +943,8 @@ impl Session {
             }
             // Parked: nothing is pending, so the runner is idle until a wake or a poll. A
             // failure is only logged: the runner loses nothing by waiting unmarked.
-            if let Err(e) = self.floor.parked().await {
-                tracing::warn!(error = %e, "could not tell floor-services that the runner is waiting");
+            if let Err(e) = self.engine.parked().await {
+                tracing::warn!(error = %e, "could not tell the engine that the runner is waiting");
             }
             woke = Some(self.wait(cx).await?);
         }
@@ -848,17 +963,18 @@ impl Session {
 
     async fn assignment_now(&mut self) -> Result<Assignment, String> {
         let mut last = String::new();
-        for attempt in 0..5u32 {
-            match self.floor.agent().await {
+        for attempt in 0..=5u32 {
+            match self.engine.agent().await {
                 Ok(a) => {
-                    self.reporter.saw(a.run());
                     self.assignment = a.clone();
                     return Ok(a);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, attempt, "cannot read the Work Item; retrying");
                     last = e;
-                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    if attempt < 5 {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    }
                 }
             }
         }

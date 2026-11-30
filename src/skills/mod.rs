@@ -1,14 +1,11 @@
-//! A Station's Skills, fetched from floor-services and unpacked before the runner has a
-//! Work Item: this needs only the Station and its Revision, so it can run while a snapshot
-//! of the runner is made and is then shared by every runner made from it.
+//! Install the authenticated Skill archives assigned to this Station's Revision.
 
-pub mod archive;
-
+mod archive;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::floor::{Setup, StationServices};
+use crate::engine::{Setup, StationApi};
 
 /// The Skills unpacked for the Station, each in `<dir>/<name>`, and its `load_on_start`.
 #[derive(Debug, Clone)]
@@ -31,7 +28,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Fetches, checks and unpacks every Skill of the Station into `dir`, which it empties
 /// first. A Skill that fails any check stops it with the reason.
-pub async fn prepare(station: &StationServices, dir: &Path) -> Result<Installed, String> {
+pub async fn prepare(station: &StationApi, dir: &Path) -> Result<Installed, String> {
     let setup: Setup = station.setup().await?;
     tracing::info!(
         station = %setup.station_id,
@@ -57,10 +54,12 @@ pub async fn prepare(station: &StationServices, dir: &Path) -> Result<Installed,
         let name = &skill.name;
         if !is_key(name) || names.contains(name) {
             return Err(format!(
-                "floor-services names a Skill {name:?}, which is not a Skill name or is named twice"
+                "the engine names a Skill {name:?}, which is not a Skill name or is named twice"
             ));
         }
-        let bytes = station.archive(name, skill.size).await?;
+        let bytes = station
+            .archive(&setup.floor_revision_id, name, skill.size)
+            .await?;
         let (name_, sha256, d) = (name.clone(), skill.sha256.clone(), dir.to_owned());
         let summary = blocking(move || {
             let name = name_;
@@ -117,7 +116,7 @@ mod tests {
 
     #[test]
     fn names_are_keys() {
-        for ok in ["a", "deploy", "code-review", "x9"] {
+        for ok in ["a", "deploy", "build-docs", "x9"] {
             assert!(is_key(ok), "{ok}");
         }
         for bad in ["", "A", "9a", "-a", "a/b", "..", "a b", &"a".repeat(65)] {
@@ -127,9 +126,9 @@ mod tests {
 
     #[test]
     fn loads_only_what_the_station_has_in_the_listed_order() {
-        let has = vec!["review".to_owned(), "deploy".to_owned()];
-        let want = vec!["deploy".to_owned(), "loop".to_owned(), "review".to_owned()];
-        assert_eq!(to_load(&want, &has), vec!["deploy", "review"]);
+        let has = vec!["format".to_owned(), "deploy".to_owned()];
+        let want = vec!["deploy".to_owned(), "loop".to_owned(), "format".to_owned()];
+        assert_eq!(to_load(&want, &has), vec!["deploy", "format"]);
         assert!(to_load(&want, &[]).is_empty());
     }
 }

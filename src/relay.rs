@@ -14,13 +14,15 @@ use agent_client_protocol::{
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
 
-const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const VERSION: &str = "2025-11-25";
+const SESSION: &str = "mcp-session-id";
 
 #[derive(Clone)]
 pub struct Relay {
     http: reqwest::Client,
     url: Arc<str>,
     next_id: Arc<AtomicU64>,
+    session: Arc<tokio::sync::Mutex<Option<reqwest::header::HeaderValue>>>,
 }
 
 impl Relay {
@@ -29,59 +31,114 @@ impl Relay {
             http,
             url: url.into(),
             next_id: Arc::new(AtomicU64::new(1)),
+            session: Arc::default(),
         }
     }
 
-    pub async fn call(
+    fn post(&self, body: Value) -> reqwest::RequestBuilder {
+        self.http
+            .post(&*self.url)
+            .timeout(Duration::from_secs(300))
+            .header("accept", "application/json, text/event-stream")
+            .json(&body)
+    }
+
+    async fn session_id(&self) -> Result<reqwest::header::HeaderValue, Error> {
+        let mut session = self.session.lock().await;
+        if let Some(id) = session.as_ref() {
+            return Ok(id.clone());
+        }
+        let r = self
+            .post(json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {
+                    "protocolVersion": VERSION, "capabilities": {},
+                    "clientInfo": {"name": "matarunner", "version": env!("CARGO_PKG_VERSION")}
+                }
+            }))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let id = r.headers().get(SESSION).cloned();
+        let reply = read_reply(r, 0).await?;
+        if reply["result"]["protocolVersion"] != VERSION {
+            return Err(failure(
+                "the work item tools did not negotiate the requested MCP version".into(),
+            ));
+        }
+        let id =
+            id.ok_or_else(|| failure("the work item tools did not supply a session ID".into()))?;
+        let r = self
+            .post(json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
+            .header(SESSION, &id)
+            .header("mcp-protocol-version", VERSION)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !r.status().is_success() {
+            return Err(failure(format!(
+                "the work item tools refused initialization: {}",
+                r.status()
+            )));
+        }
+        *session = Some(id.clone());
+        Ok(id)
+    }
+
+    async fn call(
         &self,
         method: String,
         params: Option<Map<String, Value>>,
     ) -> Result<McpOutcome, Error> {
+        let session_id = self.session_id().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let version = params
-            .as_ref()
-            .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get(PROTOCOL_VERSION_KEY))
-            .and_then(Value::as_str)
-            .unwrap_or("2026-07-28")
-            .to_owned();
         let mut body = json!({"jsonrpc": "2.0", "id": id, "method": method});
-        if let Some(p) = &params {
-            body["params"] = Value::Object(p.clone());
+        if let Some(mut params) = params {
+            // The downstream ACP connection uses per-request MCP negotiation.
+            // The upstream session already negotiated its own version and capabilities.
+            if let Some(meta) = params.get_mut("_meta").and_then(Value::as_object_mut) {
+                meta.remove("io.modelcontextprotocol/protocolVersion");
+                meta.remove("io.modelcontextprotocol/clientCapabilities");
+            }
+            body["params"] = Value::Object(params);
         }
-        let mut req = self
-            .http
-            .post(&*self.url)
-            .timeout(Duration::from_secs(300))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", version)
-            .header("mcp-method", &method);
-        if let Some(name) = header_name(&method, params.as_ref()) {
-            req = req.header("mcp-name", name);
-        }
-        let r = req
-            .json(&body)
+        let r = self
+            .post(body)
+            .header(SESSION, &session_id)
+            .header("mcp-protocol-version", VERSION)
             .send()
             .await
-            .map_err(|e| failure(format!("cannot reach the work item tools: {e}")))?;
-        let status = r.status();
-        let is_stream = r
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"));
-        let reply = if is_stream {
-            read_stream(r, id).await?
-        } else {
-            let text = r.text().await.map_err(|e| failure(e.to_string()))?;
-            serde_json::from_str::<Value>(&text).map_err(|_| {
-                failure(format!(
-                    "the work item tools answered {status} without a JSON-RPC reply"
-                ))
-            })?
-        };
-        outcome(reply)
+            .map_err(transport_error)?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            let mut session = self.session.lock().await;
+            if session.as_ref() == Some(&session_id) {
+                *session = None;
+            }
+        }
+        outcome(read_reply(r, id).await?)
+    }
+}
+
+fn transport_error(e: reqwest::Error) -> Error {
+    failure(format!("cannot reach the work item tools: {e}"))
+}
+
+async fn read_reply(r: reqwest::Response, id: u64) -> Result<Value, Error> {
+    let status = r.status();
+    if !status.is_success() {
+        return Err(failure(format!("the work item tools answered {status}")));
+    }
+    let is_stream = r
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    if is_stream {
+        read_stream(r, id).await
+    } else {
+        r.json()
+            .await
+            .map_err(|_| failure("the work item tools sent an invalid JSON-RPC reply".into()))
     }
 }
 
@@ -115,41 +172,15 @@ fn failure(message: String) -> Error {
     Error::internal_error().data(json!(message))
 }
 
-fn header_name(method: &str, params: Option<&Map<String, Value>>) -> Option<String> {
-    let key = match method {
-        "tools/call" | "prompts/get" => "name",
-        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => "uri",
-        _ => return None,
-    };
-    params?
-        .get(key)?
-        .as_str()
-        .filter(|v| v.bytes().all(|b| (0x20..0x7f).contains(&b)))
-        .map(str::to_owned)
-}
-
 async fn read_stream(r: reqwest::Response, id: u64) -> Result<Value, Error> {
-    let mut body = r.bytes_stream();
-    let mut buf = String::new();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| failure(e.to_string()))?;
-        buf.push_str(&String::from_utf8_lossy(&chunk).replace('\r', ""));
-        while let Some(i) = buf.find("\n\n") {
-            let event: String = buf.drain(..i + 2).collect();
-            let data: String = event
-                .lines()
-                .filter_map(|l| l.strip_prefix("data:"))
-                .map(str::trim_start)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if data.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&data)
-                && v.get("id").and_then(Value::as_u64) == Some(id)
-            {
-                return Ok(v);
-            }
+    use eventsource_stream::Eventsource;
+    let mut events = r.bytes_stream().eventsource();
+    while let Some(event) = events.next().await {
+        let event = event.map_err(|e| failure(e.to_string()))?;
+        if let Ok(v) = serde_json::from_str::<Value>(&event.data)
+            && v.get("id").and_then(Value::as_u64) == Some(id)
+        {
+            return Ok(v);
         }
     }
     Err(failure(
@@ -186,16 +217,6 @@ fn outcome(reply: Value) -> Result<McpOutcome, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_the_called_tool_in_its_header() {
-        let p = json!({"name": "inbox", "arguments": {}});
-        assert_eq!(
-            header_name("tools/call", p.as_object()).as_deref(),
-            Some("inbox")
-        );
-        assert_eq!(header_name("tools/list", p.as_object()), None);
-    }
 
     #[test]
     fn keeps_inner_errors_apart_from_results() {
