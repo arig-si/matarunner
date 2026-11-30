@@ -113,13 +113,123 @@ The runner configures its spawned harnesses' Git environment to send the bearer 
 
 `harness_settings` by harness:
 
-- `claude_code` (also `claude-code`): `{settings_json, subagents}`. `settings_json` (default `{}`) is written to `$CLAUDE_CONFIG_DIR/settings.json`, Claude Code's user settings, with `CLAUDE_CONFIG_DIR` set to `<MATARUNNER_HOME>/claude`; it may not set `apiKeyHelper` or an `env` entry for `ANTHROPIC_*` or `CLAUDE_CONFIG_DIR`. `subagents: false` (default `true`) passes `disallowedTools: ["Agent", "Task"]` in `_meta.claudeCode.options` of `session/new`. The Station's Skills are `$CLAUDE_CONFIG_DIR/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
-- `codex` accepts a boolean `fast` setting, which defaults to false. When enabled, it selects the model's fast variant and prices turns using the `<model>:fast` entry. The session fails if the adapter offers no fast mode for the model. Codex reads the Station's Skills from `$CODEX_HOME/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
-- `remote-acp` accepts empty settings (`{}`). The runner skips local Skill loading in the remote harness and warns if the Station has assigned Skills.
+- `claude_code` (also `claude-code`): `{mode, settings_json, subagents}`. The mode defaults to `bypassPermissions`. Set it to `default`, `acceptEdits`, `plan` or `auto` to use the corresponding native mode. `settings_json` (default `{}`) is written to `$CLAUDE_CONFIG_DIR/settings.json`, Claude Code's user settings, with `CLAUDE_CONFIG_DIR` set to `<MATARUNNER_HOME>/claude`; it may not set `apiKeyHelper` or an `env` entry for `ANTHROPIC_*` or `CLAUDE_CONFIG_DIR`. `subagents: false` (default `true`) passes `disallowedTools: ["Agent", "Task"]` in `_meta.claudeCode.options` of `session/new`. The Station's Skills are `$CLAUDE_CONFIG_DIR/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
+- `codex` accepts `mode`, `fast` and `mcp_servers`. Mode defaults to `agent-full-access`. Use `permission-profile:container` for native on-request approvals with a human reviewer and root write and network access within the container. The other modes are `agent`, `read-only` and `workspace-write`. The last two can require sandbox capabilities unavailable in the runner container. The boolean `fast` defaults to false. When enabled, it selects the model's fast variant and prices turns using the `<model>:fast` entry. The session fails if the adapter offers no fast mode for the model. Codex reads the Station's Skills from `$CODEX_HOME/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
+- `remote-acp` accepts empty settings (`{}`). The remote agent configures what it asks about. Matara carries its standard ACP allow-once and reject choices. The runner skips local Skill loading in the remote harness and warns if the Station has assigned Skills.
 
 Each harness is a small adapter in `src/harness/`: how to reach it, which credentials it gets, whether it authenticates, how it takes the tools and the system prompt, and how its spend is counted. The runner in `src/runner.rs` only reads those choices.
 
-Permission requests from a harness are approved (allow always, else allow once): a Station Worker runs unattended. Claude Code's session `mode` is set to `default`, so its tool permissions come to matarunner as permission requests instead of being decided by its own classifier.
+When the harness asks for permission, matarunner holds the ACP callback and
+raises an ApprovalRequest in Matara. The Work Order customer or an Owner can
+answer with one of the actions the harness supports for that call. A wake signal
+prompts the runner to reread the record before it replies to the harness. The
+runner also rereads after reconnecting and at the polling interval. The
+heartbeat stays active while a callback is held, with no approval deadline.
+Terminal work or loss of the callback, session or run ends the wait. The
+runner releases its approval session when the connection ends or it handles a
+shutdown signal.
+
+An ApprovalRequest always offers reject and at least one allow action. The
+runner uses the harness's native refusal when available and the ACP cancelled
+outcome otherwise. If that refusal interrupts a live turn, the runner starts a
+continuation that asks the Station to leave the call declined. If no allow can
+be represented, the runner records a diagnostic naming the tool in the Work
+Item history before declining the permission.
+
+The runner logs one INFO `permission callback` event per ACP permission
+request with the harness, tool name, ACP session ID, and tool call ID.
+`native_options` and `offered_actions` are JSON-encoded arrays. The first
+contains the native option IDs, kinds, and labels in callback order. The second
+contains the actions selected for the Matara ApprovalRequest. It is empty
+when the callback is unsupported or is cancelled before action selection.
+The event omits raw arguments. A native label can itself contain command text.
+
+The default local modes let ordinary calls run unattended. Claude Code can still
+ask for a safety check, explicit ask rule, or mandatory interaction that bypasses
+its normal mode.
+
+The runner configures its own Matara MCP server for native approval in every
+local harness mode. Other servers follow the harness's native permission rules.
+
+This Claude Code profile uses native Manual mode. Register the business MCP
+server through Claude Code or the ACP session.
+
+```json
+{
+  "mode": "default"
+}
+```
+
+The runner adds `mcp__matara__*` to Claude Code's allow rules. Explicit Floor
+ask or deny rules covering Matara tools retain native precedence.
+
+Claude Code can offer `allow-once` and `reject` on ordinary tool requests. For
+ordinary MCP tools, `allow-with-updates` can add an exact-tool rule to
+settings private to the Work Item. An explicit ask such as
+`"ask": ["mcp__business__record"]` in `permissions` leaves one-shot choices.
+Claude can also offer session-only read rules and item-local rules for a
+WebFetch domain, a sandbox network host, or an exact Skill. The ACP file-write
+option can bundle a mode change or directory access, so it has no Work Item
+grant. The runner offers a Work Item grant for Bash and PowerShell when the
+pinned Claude adapter offers `allow-with-updates` with kind `allow_always` and
+the label “Yes, and don't ask again for … commands”. In a local default-mode
+ACP v1 run with `@agentclientprotocol/claude-agent-acp` 0.109.1, Bash
+`touch a.txt` offered only `allow-once` and `reject`. The SDK proposed a
+bundle with an exact Bash rule in `localSettings`, session directory access
+(`addDirectories`), and a session mode change to `acceptEdits` (`setMode`).
+The adapter suppressed the mixed bundle. For `touch d.txt && touch e.txt`,
+the SDK proposed only exact rules for the two component commands, so the
+adapter also offered `allow-with-updates`. The exact rules persisted in
+`localSettings` can survive a session replacement in the same private Work
+Item directory.
+
+The runner requires the native choice in the callback before offering the
+Work Item grant. ACP exposes the choice's ID, kind, and label and omits the
+underlying updates. Claude chooses the command patterns and where they are
+saved. The runner skips shell choices labeled for directory access, read
+rules, or a mode change. Entering and exiting plan mode both offer allow once
+and reject. Allowing exit switches to manual approval mode. Rejecting exit
+ends the current Claude turn and leaves plan mode in place.
+
+For Codex, this profile uses native annotation-driven approvals for a business
+server.
+
+```json
+{
+  "mode": "permission-profile:container",
+  "mcp_servers": {
+    "business": {
+      "url": "http://127.0.0.1:17631/mcp",
+      "default_tools_approval_mode": "auto"
+    }
+  }
+}
+```
+
+Custom Codex servers take an HTTP(S) `url` or a stdio `command` with optional
+`args`. The runner sets the Matara server's URL and bearer and defaults its
+approval mode to `approve`. Explicit Floor server-level and per-tool choices
+retain native precedence. On custom servers, `default_tools_approval_mode`
+sets the default. For example,
+`"tools": {"record": {"approval_mode": "prompt"}}` overrides that default
+for `record`. Both fields take `auto`, `writes`, `prompt` or `approve`.
+Codex's `auto` uses the tool annotations. Its `writes` asks for tools
+without a read-only hint, `prompt` asks for every call and `approve` skips
+an ordinary prompt.
+
+Codex MCP maps `allow_once`, `cancel`, and, when offered, `allow_session`
+to Matara's allow once, reject, and allow for this Work Item. The approval
+shows tool arguments from the matching Codex ACP update when available and
+explains when Codex did not provide them. Other Codex approvals also explain
+missing arguments and can offer session grants. Reject uses the native decline or cancel when
+offered, or ACP cancellation otherwise. Native cancellation for some Codex
+local calls can end the current turn. A replacement session may ask again for
+a session grant. The runner keeps no policy cache.
+
+The runner declines callbacks with no supported allow and records the tool in
+Work Item history. Examples include standalone MCP elicitation, Codex plan
+implementation prompts and choices that can only grant
+out-of-scope permissions or amend policy.
 
 ## Configuration
 
@@ -128,7 +238,7 @@ Environment variables configure startup. The runner reads the item credential on
 The harnesses never hold a subscription or API key, only the model proxy's:
 
 - Claude Code gets `ANTHROPIC_BASE_URL` set to the proxy URL and `ANTHROPIC_AUTH_TOKEN` set to the proxy key.
-- Codex uses `<MATARUNNER_HOME>/codex/<item-id>` as its `CODEX_HOME`, whose `config.toml` sets `model_provider = "matara"` and `[model_providers.matara]` with `base_url = "<proxy URL>/v1"`, `env_key = "MODEL_PROXY_KEY"` and `wire_api = "responses"`, and the proxy key as `MODEL_PROXY_KEY`. Codex runs commands without asking and without its own sandbox (`approval_policy = "never"`, `sandbox_mode = "danger-full-access"`, and the codex-acp mode `agent-full-access`): the container is the sandbox.
+- Codex uses `<MATARUNNER_HOME>/codex/<item-id>` as its `CODEX_HOME`, whose `config.toml` sets `model_provider = "matara"` and `[model_providers.matara]` with `base_url = "<proxy URL>/v1"`, `env_key = "MODEL_PROXY_KEY"` and `wire_api = "responses"`, and the proxy key as `MODEL_PROXY_KEY`. In the default mode, Codex runs commands without asking and without its own sandbox (`approval_policy = "never"`, `sandbox_mode = "danger-full-access"`, and the codex-acp mode `agent-full-access`): the container is the sandbox.
 
 | Variable | Required | Meaning |
 |---|---|---|
@@ -148,7 +258,7 @@ The harnesses never hold a subscription or API key, only the model proxy's:
 | `MATARUNNER_CODEX_PRICES` | no | JSON object from model to `{"input", "cached_input", "cache_write", "output"}` in USD per million tokens; `cached_input` and `cache_write` default to `input`. A model without a price is reported at $0. Unset, the table in `src/codex-prices.json` is built in; a set value replaces it whole |
 | `MATARUNNER_REMOTE_ACP_URL` | for `remote-acp` | The remote agent's endpoint: `http(s)://` for Streamable HTTP, `ws(s)://` for WebSocket; `/acp` is appended unless the path ends with it |
 | `MATARUNNER_REMOTE_ACP_SECRET` | for `remote-acp` | Sent to the remote agent as `Authorization: Bearer <secret>` |
-| `MATARUNNER_POLL_SECONDS` | no | While waiting, how often to read the Work Item again when no wake comes, in seconds; 60 by default |
+| `MATARUNNER_POLL_SECONDS` | no | While waiting, how often to reread the Work Item or a held ApprovalRequest when no wake comes, in seconds; 60 by default |
 | `MATARUNNER_HEARTBEAT_SECONDS` | no | How often the runner tells Matara it is alive, in whole seconds, at least 1; 5 by default |
 | `MATARUNNER_TURN_RETRIES` | no | How many times a turn that failed for anything but a model limit is sent again; 2 by default |
 | `MATARUNNER_RETRY_SECONDS` | no | The wait before the first of those, doubled for each one after (at most 5 minutes); 15 by default |

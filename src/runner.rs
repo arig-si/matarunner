@@ -1,12 +1,18 @@
+mod approval;
+
+use self::approval::Approvals;
+
 use std::{
+    future::Future,
     io::ErrorKind,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use agent_client_protocol::{
-    Agent, Client, NullRun,
+    Agent, Client, ErrorCode, Handled, NullRun,
     mcp_server::McpServer,
     schema::ProtocolVersion,
     util::MatchDispatch,
@@ -15,12 +21,10 @@ use agent_client_protocol::{
         schema::{
             AuthenticateRequest, CancelNotification, ContentBlock, ContentChunk, HttpHeader,
             Implementation, InitializeRequest, InitializeResponse, McpServer as McpServerDecl,
-            McpServerHttp, NewSessionRequest, PermissionOptionKind, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-            SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-            SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId,
-            SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
-            SystemPrompt, TextContent,
+            McpServerHttp, NewSessionRequest, RequestPermissionRequest, ResumeSessionRequest,
+            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+            SessionConfigSelectOptions, SessionConfigValueId, SessionNotification, SessionUpdate,
+            SetSessionConfigOptionRequest, StopReason, SystemPrompt, TextContent,
         },
     },
 };
@@ -31,7 +35,7 @@ use crate::{
     config::{Config, Secret},
     harness::{self, Harness, SystemPromptRoute, Tools, codex},
     heartbeat::Heartbeat,
-    matara::{self, Agent as Assignment, Matara, Profile, StationApi, Woken},
+    matara::{self, Agent as Assignment, ApprovalWake, Matara, Profile, StationApi, Woken},
     prompt,
     ready::{Phase, Readiness},
     relay::Relay,
@@ -42,7 +46,45 @@ use crate::{
     transcript::{self, Transcript},
 };
 
-pub async fn run(config: Config) -> Result<(), String> {
+const STOPPED_BY_SIGNAL: &str = "stopped by a signal";
+
+pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+    let mut shutdown = std::pin::pin!(shutdown);
+    let prepared = tokio::select! {
+        biased;
+        () = &mut shutdown => return Err(STOPPED_BY_SIGNAL.to_owned()),
+        result = prepare(&config) => result?,
+    };
+    let Some((ready, installed, connected, assignment)) = prepared else {
+        return Ok(());
+    };
+    // Keep the wake stream open through cleanup and any give-up report.
+    let _held = connected.wakes.clone();
+    let reporter = Reporter::start(connected.matara.clone());
+    match work_on(
+        config,
+        ready,
+        installed,
+        connected,
+        assignment,
+        reporter.clone(),
+        shutdown,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(WorkExit::Signal) => Err(STOPPED_BY_SIGNAL.to_owned()),
+        Err(WorkExit::Failed(e)) => {
+            reporter.give_up(&retry::first_line(&e), None);
+            reporter.flush_give_up(GAVE_UP_WITHIN).await;
+            Err(e)
+        }
+    }
+}
+
+type Prepared = (Readiness, skills::Installed, Connected, Assignment);
+
+async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
     let mut ready = Readiness::start(
         config.listen,
         config.work_item_from.clone(),
@@ -52,7 +94,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     // Start the heartbeat and wake stream as soon as the item is known, even during Skill setup.
     let http = matara::client(&config.runner_token)?;
     let early = match config.work_item_id.as_deref().zip(config.run) {
-        Some((id, run)) => Some(connect(http.clone(), &config, id, run)?),
+        Some((id, run)) => Some(connect(http.clone(), config, id, run)?),
         None => None,
     };
     let station = StationApi::new(http.clone(), &config.matara_url, &config.station_id)?;
@@ -67,7 +109,7 @@ pub async fn run(config: Config) -> Result<(), String> {
                 r = preparing => r?,
                 Ok(_) = wakes.wait_for(|w| w.cancelled) => {
                     tracing::info!("the Work Item is Cancelled while the Skills were prepared; stopping");
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -75,21 +117,15 @@ pub async fn run(config: Config) -> Result<(), String> {
     };
     ready.set(Phase::Waiting);
     // With no fixed item, wait for the listener or the actor file to supply it.
-    let Connected {
-        matara,
-        wakes,
-        reopen,
-        heartbeat,
-    } = match early {
+    let connected = match early {
         Some(c) => c,
         None => {
             tracing::info!("waiting for the Work Item on POST /work_item");
             let assignment = ready.work_item().await?;
-            connect(http, &config, &assignment.id, assignment.run)?
+            connect(http, config, &assignment.id, assignment.run)?
         }
     };
-    // `_held` keeps the stream open through the give-up report below.
-    let _held = wakes.clone();
+    let matara = &connected.matara;
     let mut assignment = matara.agent().await?;
     if assignment.station.id != config.station_id {
         return Err(format!(
@@ -101,35 +137,30 @@ pub async fn run(config: Config) -> Result<(), String> {
         ));
     }
     if finished(&assignment) {
-        return Ok(());
+        return Ok(None);
     }
     matara
         .localize_files(&mut assignment, &config.home.join("inputs"))
         .await?;
-    // The session's actuals go to Matara from here on; whatever ends the runner early is
-    // reported as a give-up, and waited on a little, before it exits.
-    let reporter = Reporter::start(matara.clone());
-    let r = work_on(
-        config,
-        ready,
-        installed,
-        matara,
-        assignment,
-        reporter.clone(),
-        (wakes, reopen, heartbeat),
-    )
-    .await;
-    if let Err(e) = &r {
-        reporter.give_up(&retry::first_line(e), None);
-        reporter.flush_give_up(GAVE_UP_WITHIN).await;
+    Ok(Some((ready, installed, connected, assignment)))
+}
+
+enum WorkExit {
+    Signal,
+    Failed(String),
+}
+
+impl From<String> for WorkExit {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
     }
-    r
 }
 
 /// Matara connections for the assigned Work Item.
 struct Connected {
     matara: Matara,
     wakes: watch::Receiver<Woken>,
+    approval_wake: watch::Receiver<ApprovalWake>,
     reopen: Arc<Notify>,
     heartbeat: Heartbeat,
 }
@@ -144,10 +175,11 @@ fn connect(
     let matara = Matara::new(http, &config.matara_url, work_item_id, run)?;
     let heartbeat = Heartbeat::start(matara.clone(), config.heartbeat);
     let reopen = Arc::new(Notify::new());
-    let wakes = matara.wakes_reopened_by(reopen.clone());
+    let (wakes, approval_wake) = matara.wakes_reopened_by(reopen.clone());
     Ok(Connected {
         matara,
         wakes,
+        approval_wake,
         reopen,
         heartbeat,
     })
@@ -161,11 +193,19 @@ async fn work_on(
     config: Config,
     ready: Readiness,
     installed: skills::Installed,
-    matara: Matara,
+    connected: Connected,
     assignment: Assignment,
     reporter: Reporter,
-    (wakes, reopen, heartbeat): (watch::Receiver<Woken>, Arc<Notify>, Heartbeat),
-) -> Result<(), String> {
+    shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Result<(), WorkExit> {
+    let Connected {
+        matara,
+        wakes,
+        approval_wake,
+        reopen,
+        heartbeat,
+    } = connected;
+    let approvals = Approvals::new(matara.clone(), reporter.clone(), approval_wake, config.poll);
     let mut ready = ready;
     let work_item_id = assignment.work_item_id.clone();
     ready.set(Phase::Working);
@@ -183,15 +223,16 @@ async fn work_on(
     if let Some(mut wakes) = ready.wakes()
         && config.work_item_from.is_some()
     {
-        let (matara, phase, reopen, reporter) = (
+        let (matara, phase, reopen, reporter, approvals) = (
             matara.clone(),
             ready.setter(),
             reopen.clone(),
             reporter.clone(),
+            approvals.clone(),
         );
         tokio::spawn(async move {
             while let Some(run) = wakes.recv().await {
-                matara.resume_run(run);
+                approvals.resume_run(run);
                 heartbeat.now();
                 reopen.notify_one();
                 loop {
@@ -281,7 +322,8 @@ async fn work_on(
         poll: config.poll,
         retry: config.retry,
         acted: false,
-        reporter,
+        reporter: reporter.clone(),
+        approvals: approvals.clone(),
         wakes,
     };
     let transport = transport.connect()?;
@@ -291,21 +333,46 @@ async fn work_on(
     // transcript is flushed, and its last upload given its bounded wait, before the session
     // reports it is over.
     let (done_tx, done) = tokio::sync::oneshot::channel();
+    let callbacks = approvals.clone();
+    let updates = approvals.clone();
+    let connection_approvals = approvals.clone();
+    let closing = approvals.clone();
     let connection = Client
         .v1()
         .name("matarunner")
+        .on_close(async move |_| {
+            closing.stop();
+            Ok(())
+        })
+        .on_receive_notification(
+            async move |notification: SessionNotification, cx| {
+                if name == codex::NAME {
+                    updates.observe(&notification);
+                }
+                Ok(Handled::No {
+                    message: (notification, cx),
+                    retry: false,
+                })
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_request(
-            async |r: RequestPermissionRequest, responder, _cx| responder.respond(approve(r)),
+            async move |request: RequestPermissionRequest, responder, cx| {
+                callbacks.receive(name, request, responder, cx)
+            },
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+            connection_approvals.start();
             let r = session.drive(cx).await;
             let _ = done_tx.send(r.clone());
             Ok(r)
         });
-    tokio::pin!(connection);
+    let mut connection = Box::pin(connection);
     let outcome = tokio::select! {
-        o = &mut connection => o,
+        biased;
+        () = shutdown => None,
+        o = &mut connection => Some(o),
         r = async {
             match done.await {
                 Ok(r) => {
@@ -316,38 +383,27 @@ async fn work_on(
             }
         } => {
             tracing::warn!(grace_seconds = CLOSE_GRACE.as_secs(), "the {name} harness did not close the connection after the session; leaving it");
-            Ok(r)
+            Some(Ok(r))
         }
     };
-    match outcome {
-        Ok(r) => r,
-        Err(e) => Err(format!("the {name} harness failed: {e}")),
+    approvals.stop();
+    drop(connection);
+    let Some(outcome) = outcome else {
+        approvals.finish().await;
+        return Err(WorkExit::Signal);
+    };
+    let result = outcome
+        .map_err(|e| format!("the {name} harness failed: {e}"))
+        .and_then(|r| r);
+    if let Err(e) = &result {
+        reporter.give_up(&retry::first_line(e), None);
     }
+    approvals.finish().await;
+    result.map_err(WorkExit::Failed)
 }
 
 /// How long the connection to a harness has to close once the session is over.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
-
-fn approve(r: RequestPermissionRequest) -> RequestPermissionResponse {
-    let choice = [
-        PermissionOptionKind::AllowAlways,
-        PermissionOptionKind::AllowOnce,
-    ]
-    .iter()
-    .find_map(|k| r.options.iter().find(|o| o.kind == *k));
-    match choice {
-        Some(o) => {
-            tracing::info!(tool = r.tool_call.fields.title.as_deref().unwrap_or("?"), option = %o.option_id, "approved a permission request");
-            RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
-                SelectedPermissionOutcome::new(o.option_id.clone()),
-            ))
-        }
-        None => {
-            tracing::warn!("a permission request offered no allow option; cancelled it");
-            RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
-        }
-    }
-}
 
 struct Session {
     harness: &'static str,
@@ -371,6 +427,7 @@ struct Session {
     /// tool call. A failed turn that did is not sent again as it was, but continued.
     acted: bool,
     reporter: Reporter,
+    approvals: Approvals,
     wakes: watch::Receiver<Woken>,
 }
 
@@ -432,13 +489,18 @@ fn text(s: impl Into<String>) -> ContentBlock {
 impl Session {
     /// The session, then the rest of its transcript sent, however the session ended.
     async fn drive(mut self, cx: ConnectionTo<Agent>) -> Result<(), String> {
-        let r = self.work(&cx).await;
+        let r = tokio::select! {
+            biased;
+            () = cx.incoming_closed() => Err(format!("lost the {} harness connection", self.harness)),
+            result = self.work(&cx) => result,
+        };
         // Retries spent or the harness lost: Matara hears it before the runner exits, while
         // the rest of the transcript goes and the harness closes; `run` waits for it.
         if let Err(e) = &r {
             let turn = (self.transcript.turn > 0).then_some(self.transcript.turn);
             self.reporter.give_up(&retry::first_line(e), turn);
         }
+        self.approvals.stop();
         self.transcript.finish().await;
         r
     }
@@ -579,7 +641,8 @@ impl Session {
             self.transcript.attempt = self.assignment.attempt;
             self.transcript.prompt(&blocks);
             self.reporter.report(Status::Working { turn });
-            let stop = self.turn(cx, &mut session, blocks.clone()).await;
+            let refusals = self.approvals.begin_turn();
+            let stop = self.turn(cx, &mut session, blocks.clone(), &refusals).await;
             let usage = self.meter.end_turn();
             self.transcript.turn_end(match &stop {
                 Ok(Ok(r)) => serde_json::json!({"stop_reason": r, "usage": &usage}),
@@ -600,7 +663,7 @@ impl Session {
                         // What ran before the error stays in the session: sending the turn again
                         // would invite doing it twice. Only a turn that did nothing goes again
                         // as it was.
-                        if self.acted {
+                        if self.acted || refusals.occurred() {
                             blocks = vec![text(prompt::continue_after(&retry::first_line(&e)))];
                         }
                         turn += 1;
@@ -615,6 +678,16 @@ impl Session {
             }
             tries = Tries::default();
             tracing::info!(turn, stop_reason = ?stop, "turn ended");
+            if stop == StopReason::Cancelled && refusals.occurred() {
+                if self.wakes.borrow().cancelled || finished(&self.assignment_now().await?) {
+                    return Ok(());
+                }
+                blocks = vec![text(
+                    "A tool permission was declined. Continue the Work Item from where you stopped and leave that tool call declined.",
+                )];
+                turn += 1;
+                continue;
+            }
             blocks = match self.next(cx).await? {
                 Some(t) => vec![text(t)],
                 None => return Ok(()),
@@ -843,6 +916,7 @@ impl Session {
         cx: &ConnectionTo<Agent>,
         session: &mut ActiveSession<'static, Agent>,
         blocks: Vec<ContentBlock>,
+        refusals: &approval::TurnRefusals,
     ) -> Result<Result<StopReason, String>, String> {
         let h = self.harness;
         session
@@ -912,6 +986,9 @@ impl Session {
                             tracing::info!(error = %e, "the {h} harness ended the cancelled turn with an error");
                             return Ok(Ok(StopReason::Cancelled));
                         }
+                        Err(e) if e.code == ErrorCode::REQUEST_CANCELLED && refusals.occurred() => {
+                            return Ok(Ok(StopReason::Cancelled));
+                        }
                         Err(e) => return Ok(Err(format!("the {h} harness failed the turn: {e}"))),
                     };
                     self.meter.turn_tokens(r.usage);
@@ -943,7 +1020,9 @@ impl Session {
             }
             // Parked: nothing is pending, so the runner is idle until a wake or a poll. A
             // failure is only logged: the runner loses nothing by waiting unmarked.
-            if let Err(e) = self.matara.parked().await {
+            if !self.reporter.is_awaiting_approval()
+                && let Err(e) = self.matara.parked().await
+            {
                 tracing::warn!(error = %e, "could not tell Matara that the runner is waiting");
             }
             woke = Some(self.wait(cx).await?);

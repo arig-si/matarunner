@@ -54,12 +54,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = rt.block_on(async {
-        tokio::select! {
-            r = runner::run(config) => r,
-            () = terminated() => Err("stopped by a signal".to_owned()),
-        }
-    });
+    let result = rt.block_on(runner::run(config, terminated()));
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
     match result {
         Ok(()) => {

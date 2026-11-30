@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    matara::{Matara, ReportError},
+    matara::{ApprovalOwner, Matara, ReportError},
     transcript,
 };
 
@@ -19,7 +19,9 @@ const BACKOFF_CAP: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     /// A turn is in flight, or about to be sent.
-    Working { turn: u64 },
+    Working {
+        turn: u64,
+    },
     /// Between turns, nothing pending.
     Idle,
     /// No turn until `until`: `waiting_for` names what it waits on.
@@ -27,6 +29,10 @@ pub enum Status {
         waiting_for: String,
         until: SystemTime,
         reason: String,
+        turn: u64,
+    },
+    Approval {
+        owner: ApprovalOwner,
         turn: u64,
     },
     /// A turn failed; it is sent again at `until`, try `retry` of `retries`.
@@ -38,7 +44,10 @@ pub enum Status {
         turn: u64,
     },
     /// The runner stopped trying and is about to exit non-zero.
-    GaveUp { reason: String, turn: Option<u64> },
+    GaveUp {
+        reason: String,
+        turn: Option<u64>,
+    },
 }
 
 impl Status {
@@ -46,9 +55,20 @@ impl Status {
         match self {
             Status::Working { .. } => "working",
             Status::Idle => "idle",
-            Status::Waiting { .. } => "waiting",
+            Status::Waiting { .. } | Status::Approval { .. } => "waiting",
             Status::Retrying { .. } => "retrying",
             Status::GaveUp { .. } => "gave_up",
+        }
+    }
+
+    fn turn(&self) -> Option<u64> {
+        match self {
+            Status::Working { turn }
+            | Status::Waiting { turn, .. }
+            | Status::Retrying { turn, .. }
+            | Status::Approval { turn, .. } => Some(*turn),
+            Status::GaveUp { turn, .. } => *turn,
+            Status::Idle => None,
         }
     }
 
@@ -58,6 +78,10 @@ impl Status {
         b.insert("status".into(), json!(self.name()));
         let mut put = |k: &str, v: Value| {
             b.insert(k.into(), v);
+        };
+        let run = match self {
+            Status::Approval { owner, .. } => owner.run,
+            _ => run,
         };
         match self {
             Status::Working { turn } => put("turn", json!(turn)),
@@ -74,6 +98,11 @@ impl Status {
                     put("reason", json!(clip(reason)));
                 }
                 put("turn", json!(turn));
+            }
+            Status::Approval { owner, turn } => {
+                put("waiting_for", json!("approval"));
+                put("turn", json!(turn));
+                put("runner_session_id", json!(owner.runner_session_id));
             }
             Status::Retrying {
                 until,
@@ -121,8 +150,25 @@ fn clip(s: &str) -> String {
 #[derive(Debug, Clone, Default)]
 struct Want {
     status: Option<Status>,
+    turn: u64,
+    approvals: Option<(ApprovalOwner, usize)>,
     /// Goes up with each change that must reach Matara.
     seq: u64,
+}
+
+impl Want {
+    fn effective(&self) -> Option<Status> {
+        if let Some((owner, held)) = self.approvals
+            && held > 0
+            && !matches!(self.status, Some(Status::GaveUp { .. }))
+        {
+            return Some(Status::Approval {
+                owner,
+                turn: self.turn.max(1),
+            });
+        }
+        self.status.clone()
+    }
 }
 
 /// Reports the session in the background; cheap to clone.
@@ -147,22 +193,69 @@ impl Reporter {
         }
     }
 
-    /// Reports `status`, unless it is the status already reported (with the same run).
-    pub fn report(&self, status: Status) {
+    fn update(&self, change: impl FnOnce(&mut Want)) {
         self.want.send_if_modified(|w| {
-            if w.status.as_ref() == Some(&status) {
+            let before = w.effective();
+            change(w);
+            if before == w.effective() {
                 return false;
             }
-            w.status = Some(status);
             w.seq += 1;
             true
         });
     }
 
+    /// Reports the turn's status with any active approval wait applied.
+    pub fn report(&self, status: Status) {
+        self.update(|w| {
+            if let Some(turn) = status.turn() {
+                w.turn = turn;
+            }
+            w.status = Some(status);
+        });
+    }
+
+    pub fn set_approval_owner(&self, owner: ApprovalOwner) {
+        self.update(|w| w.approvals = Some((owner, 0)));
+    }
+
+    pub fn clear_approval_owner(&self, owner: ApprovalOwner) {
+        self.update(|w| {
+            if w.approvals.is_some_and(|(current, _)| current == owner) {
+                w.approvals = None;
+            }
+        });
+    }
+
+    pub fn approval_held(&self, owner: ApprovalOwner) -> HeldApproval {
+        self.adjust_approvals(owner, |held| *held += 1);
+        HeldApproval {
+            reporter: self.clone(),
+            owner,
+        }
+    }
+
+    fn adjust_approvals(&self, owner: ApprovalOwner, change: impl FnOnce(&mut usize)) {
+        self.update(|w| {
+            if let Some((current, held)) = &mut w.approvals
+                && *current == owner
+            {
+                change(held);
+            }
+        });
+    }
+
+    pub fn is_awaiting_approval(&self) -> bool {
+        matches!(
+            self.want.borrow().effective(),
+            Some(Status::Approval { .. })
+        )
+    }
+
     /// Reports the current status again, as after a wake.
     pub fn again(&self) {
         self.want.send_if_modified(|w| {
-            if w.status.is_none() {
+            if w.effective().is_none() {
                 return false;
             }
             w.seq += 1;
@@ -209,11 +302,23 @@ impl Reporter {
     }
 }
 
+pub struct HeldApproval {
+    reporter: Reporter,
+    owner: ApprovalOwner,
+}
+
+impl Drop for HeldApproval {
+    fn drop(&mut self) {
+        self.reporter
+            .adjust_approvals(self.owner, |held| *held -= 1);
+    }
+}
+
 async fn deliver(floor: Matara, mut want: watch::Receiver<Want>, done: watch::Sender<u64>) {
     let mut backoff = FIRST_BACKOFF;
     loop {
         let w = want.borrow_and_update().clone();
-        let Some(status) = w.status.filter(|_| w.seq > *done.borrow()) else {
+        let Some(status) = w.effective().filter(|_| w.seq > *done.borrow()) else {
             if want.changed().await.is_err() {
                 return;
             }

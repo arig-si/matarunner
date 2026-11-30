@@ -1,3 +1,6 @@
+mod approval;
+pub use approval::{Approval, approval};
+pub(crate) use approval::{codex_mcp_arguments, is_codex_mcp_approval};
 mod claude_code;
 pub mod codex;
 mod remote_acp;

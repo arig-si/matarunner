@@ -13,6 +13,7 @@ use std::sync::{
 };
 
 use tokio::sync::{Notify, watch};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Profile {
@@ -168,6 +169,39 @@ pub enum ReportError {
 pub struct Woken {
     pub count: u64,
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOwner {
+    pub run: i64,
+    pub runner_session_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct ApprovalEpoch {
+    pub epoch: u64,
+}
+
+#[derive(Deserialize)]
+pub struct ApprovalRecord {
+    pub id: Uuid,
+    pub run: i64,
+    pub state: String,
+    pub action: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ApprovalError {
+    Retry(String),
+    NotRunning,
+    Fenced(String),
+    Refused(String),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ApprovalWake {
+    pub revision: u64,
+    pub ended: bool,
 }
 
 #[derive(Clone)]
@@ -443,6 +477,107 @@ impl Matara {
         .await
     }
 
+    pub async fn approval_epoch(&self, run: i64) -> Result<ApprovalEpoch, ApprovalError> {
+        approval_data(
+            self.http
+                .get(format!("{}/approval-session", self.base))
+                .query(&[("run", run)]),
+            "read the approval epoch",
+        )
+        .await
+    }
+
+    pub async fn claim_approvals(
+        &self,
+        owner: ApprovalOwner,
+        expected_epoch: u64,
+    ) -> Result<ApprovalOwner, ApprovalError> {
+        approval_data(
+            self.http
+                .put(format!("{}/approval-session", self.base))
+                .json(&serde_json::json!({
+                    "run": owner.run,
+                    "runner_session_id": owner.runner_session_id,
+                    "expected_epoch": expected_epoch,
+                })),
+            "claim the approval session",
+        )
+        .await
+    }
+
+    pub async fn release_approvals(&self, owner: ApprovalOwner) -> Result<(), ApprovalError> {
+        approval_response(
+            self.http
+                .delete(format!("{}/approval-session", self.base))
+                .query(&owner),
+            "release the approval session",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn approval_diagnostic(
+        &self,
+        owner: ApprovalOwner,
+        request_id: Uuid,
+        tool_name: &str,
+    ) -> Result<(), ApprovalError> {
+        approval_response(
+            self.http
+                .put(format!("{}/approval-diagnostics/{request_id}", self.base))
+                .json(&serde_json::json!({
+                    "run": owner.run,
+                    "runner_session_id": owner.runner_session_id,
+                    "tool_name": tool_name,
+                })),
+            "report an unsupported approval request",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn raise_approval(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        approval_data(
+            self.http
+                .post(format!("{}/approval-requests", self.base))
+                .json(body),
+            "raise the approval request",
+        )
+        .await
+    }
+
+    pub async fn read_approval(
+        &self,
+        owner: ApprovalOwner,
+        id: Uuid,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        approval_data(
+            self.http
+                .get(format!("{}/approval-requests/{id}", self.base))
+                .query(&owner),
+            "read the approval request",
+        )
+        .await
+    }
+
+    pub async fn close_approval(
+        &self,
+        owner: ApprovalOwner,
+        id: Uuid,
+    ) -> Result<(), ApprovalError> {
+        approval_response(
+            self.http
+                .put(format!("{}/approval-requests/{id}/close", self.base))
+                .json(&owner),
+            "close the approval request",
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn heartbeat(&self, run: i64, within: Duration) -> Result<(), ReportError> {
         report(
             self.http
@@ -503,8 +638,12 @@ impl Matara {
     /// Like `wakes`, but `reopen` drops the stream and opens it again, and counts
     /// as a wake. An actor resumed from a snapshot calls it: its old connection
     /// did not survive the suspend.
-    pub fn wakes_reopened_by(&self, reopen: Arc<Notify>) -> watch::Receiver<Woken> {
+    pub fn wakes_reopened_by(
+        &self,
+        reopen: Arc<Notify>,
+    ) -> (watch::Receiver<Woken>, watch::Receiver<ApprovalWake>) {
         let (tx, rx) = watch::channel(Woken::default());
+        let (approval_tx, approval_rx) = watch::channel(ApprovalWake::default());
         let this = self.clone();
         tokio::spawn(async move {
             let initial = Duration::from_millis(250);
@@ -513,7 +652,7 @@ impl Matara {
             loop {
                 let opened = tokio::time::Instant::now();
                 tokio::select! {
-                    result = this.follow_wakes(&tx, &mut last) => {
+                    result = this.follow_wakes(&tx, &approval_tx, &mut last) => {
                         match result {
                             Ok(true) => {
                                 tx.closed().await;
@@ -545,13 +684,14 @@ impl Matara {
                 }
             }
         });
-        rx
+        (rx, approval_rx)
     }
 
     /// Returns true when this item or credential cannot open another wake stream.
     async fn follow_wakes(
         &self,
         tx: &watch::Sender<Woken>,
+        approval_tx: &watch::Sender<ApprovalWake>,
         last: &mut String,
     ) -> Result<bool, String> {
         let opening = self
@@ -565,6 +705,7 @@ impl Matara {
             .map_err(unreachable)?;
         if r.status() == reqwest::StatusCode::UNAUTHORIZED {
             tracing::warn!("Matara refused the runner credential for the wake stream");
+            approval_tx.send_modify(|wake| wake.ended = true);
             return Ok(true);
         }
         if !r.status().is_success() {
@@ -586,7 +727,12 @@ impl Matara {
                         tx.send_modify(|w| w.count += 1);
                     }
                     Some(Wake::Inbox(_)) => {}
+                    Some(Wake::ApprovalChanged(revision)) => {
+                        // A baseline with the same revision also wakes every watcher.
+                        approval_tx.send_modify(|wake| wake.revision = revision);
+                    }
                     Some(terminal @ (Wake::Accepted | Wake::Cancelled)) => {
+                        approval_tx.send_modify(|wake| wake.ended = true);
                         let cancelled = terminal == Wake::Cancelled;
                         if cancelled {
                             tracing::info!("woken: the Work Item is cancelled");
@@ -612,6 +758,51 @@ impl Matara {
         }
         Ok(false)
     }
+}
+
+async fn approval_response(
+    request: reqwest::RequestBuilder,
+    what: &str,
+) -> Result<reqwest::Response, ApprovalError> {
+    let response = request
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| ApprovalError::Retry(unreachable(e)))?;
+    let status = response.status();
+    check(response, what)
+        .await
+        .map_err(|error| match status.as_u16() {
+            408 | 429 | 500..=599 => ApprovalError::Retry(error),
+            409 if error.ends_with("Approval run is not running yet") => ApprovalError::NotRunning,
+            401 | 403 => ApprovalError::Fenced(error),
+            409 if [
+                "Approval session was replaced",
+                "Approval run ended",
+                "Work Item ended",
+                "Work Order ended",
+            ]
+            .iter()
+            .any(|detail| error.ends_with(detail)) =>
+            {
+                ApprovalError::Fenced(error)
+            }
+            _ => ApprovalError::Refused(error),
+        })
+}
+
+async fn approval_data<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    what: &str,
+) -> Result<T, ApprovalError> {
+    approval_response(request, what)
+        .await?
+        .json::<Envelope<T>>()
+        .await
+        .map(|envelope| envelope.data)
+        .map_err(|e| {
+            ApprovalError::Retry(format!("cannot decode Matara's response to {what}: {e}"))
+        })
 }
 
 async fn report(request: reqwest::RequestBuilder, what: &str) -> Result<(), ReportError> {
@@ -668,6 +859,7 @@ fn split_event(buf: &str) -> Option<(String, String)> {
 #[derive(Debug, PartialEq)]
 enum Wake {
     Inbox(u64),
+    ApprovalChanged(u64),
     Accepted,
     Cancelled,
     State(String),
@@ -689,6 +881,11 @@ fn wake_of(event: &str) -> Option<Wake> {
             .get("pending")?
             .as_u64()
             .map(Wake::Inbox),
+        "approval_changed" => serde_json::from_str::<serde_json::Value>(&data)
+            .ok()?
+            .get("revision")?
+            .as_u64()
+            .map(Wake::ApprovalChanged),
         "accepted" => Some(Wake::Accepted),
         "cancelled" => Some(Wake::Cancelled),
         "state" => serde_json::from_str::<serde_json::Value>(&data)
@@ -727,6 +924,11 @@ mod tests {
             Some(Wake::State("in_work".into()))
         );
         assert_eq!(wake_of("event: state\ndata: {}"), None);
+        assert_eq!(
+            wake_of("event: approval_changed\ndata: {\"revision\":0}"),
+            Some(Wake::ApprovalChanged(0))
+        );
+        assert_eq!(wake_of("event: approval_changed\ndata: {}"), None);
     }
 
     #[test]

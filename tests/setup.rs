@@ -342,7 +342,7 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
             .unwrap();
     assert_eq!(
         settings,
-        json!({"model": "model-x", "permissions": {"deny": ["WebFetch"]}})
+        json!({"model": "model-x", "permissions": {"deny": ["WebFetch"], "allow": ["mcp__matara__*"]}})
     );
     assert_eq!(
         std::fs::read_link(config.join("skills")).unwrap(),
