@@ -2,7 +2,7 @@ use agent_client_protocol::v1::schema::Usage as TurnTokens;
 
 use crate::{
     config::{Price, Prices},
-    engine::Usage,
+    matara::Usage,
 };
 
 #[derive(Debug, Clone)]

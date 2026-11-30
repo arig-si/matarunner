@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::engine::{Setup, StationApi};
+use crate::matara::{Setup, StationApi};
 
 /// The Skills unpacked for the Station, each in `<dir>/<name>`, and its `load_on_start`.
 #[derive(Debug, Clone)]
@@ -54,7 +54,7 @@ pub async fn prepare(station: &StationApi, dir: &Path) -> Result<Installed, Stri
         let name = &skill.name;
         if !is_key(name) || names.contains(name) {
             return Err(format!(
-                "the engine names a Skill {name:?}, which is not a Skill name or is named twice"
+                "Matara names a Skill {name:?}, which is not a Skill name or is named twice"
             ));
         }
         let bytes = station

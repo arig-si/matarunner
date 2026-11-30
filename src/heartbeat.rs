@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::sync::Notify;
 
-use crate::engine::{Engine, ReportError};
+use crate::matara::{Matara, ReportError};
 
 /// The longest a beat waits for its answer.
 const BEAT_WITHIN: Duration = Duration::from_secs(5);
@@ -19,7 +19,7 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
-    pub fn start(floor: Engine, every: Duration) -> Self {
+    pub fn start(floor: Matara, every: Duration) -> Self {
         let now = Arc::new(Notify::new());
         tokio::spawn(beat(floor, every, now.clone()));
         Heartbeat { now }
@@ -31,7 +31,7 @@ impl Heartbeat {
     }
 }
 
-async fn beat(floor: Engine, every: Duration, now: Arc<Notify>) {
+async fn beat(floor: Matara, every: Duration, now: Arc<Notify>) {
     let mut failing = false;
     loop {
         let run = floor.run();
@@ -43,7 +43,7 @@ async fn beat(floor: Engine, every: Duration, now: Arc<Notify>) {
                 failing = false;
             }
             Err(ReportError::Unauthorized(e)) => {
-                tracing::warn!(run, error = %e, "the engine refused the runner credential for heartbeats");
+                tracing::warn!(run, error = %e, "Matara refused the runner credential for heartbeats");
                 return;
             }
             Err(ReportError::Retry(e) | ReportError::Refused(e)) => {

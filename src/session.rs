@@ -1,4 +1,4 @@
-//! Reports the latest Session status to the engine for the assigned run.
+//! Reports the latest Session status to Matara for the assigned run.
 use std::{
     sync::Arc,
     time::{Duration, SystemTime},
@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    engine::{Engine, ReportError},
+    matara::{Matara, ReportError},
     transcript,
 };
 
@@ -136,7 +136,7 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    pub fn start(floor: Engine) -> Self {
+    pub fn start(floor: Matara) -> Self {
         let (want, pending) = watch::channel(Want::default());
         let (done_tx, done) = watch::channel(0);
         tokio::spawn(deliver(floor, pending, done_tx));
@@ -209,7 +209,7 @@ impl Reporter {
     }
 }
 
-async fn deliver(floor: Engine, mut want: watch::Receiver<Want>, done: watch::Sender<u64>) {
+async fn deliver(floor: Matara, mut want: watch::Receiver<Want>, done: watch::Sender<u64>) {
     let mut backoff = FIRST_BACKOFF;
     loop {
         let w = want.borrow_and_update().clone();
@@ -228,7 +228,7 @@ async fn deliver(floor: Engine, mut want: watch::Receiver<Want>, done: watch::Se
                 continue;
             }
             Err(ReportError::Unauthorized(e)) => {
-                tracing::error!(error = %e, "the engine refused the runner credential for Session reports");
+                tracing::error!(error = %e, "Matara refused the runner credential for Session reports");
                 done.send_replace(w.seq);
                 return;
             }

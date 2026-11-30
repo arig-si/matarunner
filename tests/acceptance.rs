@@ -166,7 +166,7 @@ async fn delegates_is_woken_during_its_turn_accepts_and_exits() {
 }
 
 #[tokio::test]
-async fn goes_on_when_engine_refuses_the_transcript() {
+async fn goes_on_when_matara_refuses_the_transcript() {
     let (fake, floor_url) = start("answer: ok").await;
     fake.floor.lock().unwrap().accept_on_return = true;
     fake.floor.lock().unwrap().fail_transcript = true;
@@ -370,7 +370,7 @@ async fn waits_idle_until_woken_then_takes_one_turn() {
 }
 
 #[tokio::test]
-async fn tells_engine_it_is_parked_after_a_turn_with_nothing_pending_and_never_during_one() {
+async fn tells_matara_it_is_parked_after_a_turn_with_nothing_pending_and_never_during_one() {
     let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;
     fake.floor.lock().unwrap().accept_on_return = true;
     let mut options = Options::new(SECRET);
@@ -389,7 +389,7 @@ async fn tells_engine_it_is_parked_after_a_turn_with_nothing_pending_and_never_d
 }
 
 #[tokio::test]
-async fn tells_engine_again_after_a_poll_that_leads_to_no_turn() {
+async fn tells_matara_again_after_a_poll_that_leads_to_no_turn() {
     let (fake, floor_url) = start("answer: done").await;
     let (_record, remote_url) = driver(Options::new(SECRET)).await;
 
@@ -417,7 +417,7 @@ async fn tells_engine_again_after_a_poll_that_leads_to_no_turn() {
 }
 
 #[tokio::test]
-async fn tells_engine_again_after_a_wake_that_leads_to_no_turn() {
+async fn tells_matara_again_after_a_wake_that_leads_to_no_turn() {
     let (fake, floor_url) = start("answer: done").await;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
 
@@ -438,7 +438,7 @@ async fn tells_engine_again_after_a_wake_that_leads_to_no_turn() {
 }
 
 #[tokio::test]
-async fn goes_on_when_engine_refuses_the_parked_call() {
+async fn goes_on_when_matara_refuses_the_parked_call() {
     let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;
     {
         let mut f = fake.floor.lock().unwrap();
@@ -453,7 +453,7 @@ async fn goes_on_when_engine_refuses_the_parked_call() {
     assert_eq!(record.of("prompt").len(), 2, "{log}");
     assert_eq!(fake.parked(), [1]);
     assert!(
-        log.contains("could not tell the engine that the runner is waiting")
+        log.contains("could not tell Matara that the runner is waiting")
             && log.contains("no parking today"),
         "{log}"
     );
@@ -873,7 +873,7 @@ async fn exits_after_a_normal_end_though_the_remote_agent_holds_the_connection()
     assert!(out.status.success(), "{}", log(&out));
 }
 
-// The session reports (ADR-0023): what engine was sent on POST /session, in order.
+// The session reports (ADR-0023): what Matara was sent on POST /session, in order.
 
 #[tokio::test]
 async fn reports_working_before_each_turn_and_idle_while_it_waits() {
@@ -1000,7 +1000,7 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
 }
 
 #[tokio::test]
-async fn goes_on_when_engine_does_not_take_the_heartbeat() {
+async fn goes_on_when_matara_does_not_take_the_heartbeat() {
     let (fake, floor_url) = start("answer: done").await;
     {
         let mut f = fake.floor.lock().unwrap();
@@ -1112,7 +1112,7 @@ async fn retries_another_failure_reported_retrying_then_gives_up_and_exits_non_z
 }
 
 #[tokio::test]
-async fn a_report_engine_cannot_take_never_holds_up_the_turn_and_arrives_later() {
+async fn a_report_matara_cannot_take_never_holds_up_the_turn_and_arrives_later() {
     let (fake, floor_url) = start("answer: done").await;
     fake.floor.lock().unwrap().session_down = true;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
@@ -1223,7 +1223,7 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
 }
 
 #[tokio::test]
-async fn gives_up_within_fifteen_seconds_though_engine_cannot_take_the_report() {
+async fn gives_up_within_fifteen_seconds_though_matara_cannot_take_the_report() {
     let (fake, floor_url) = start("answer: done").await;
     fake.floor.lock().unwrap().session_down = true;
     let mut options = Options::new(SECRET);

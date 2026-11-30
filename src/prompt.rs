@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::engine::Agent;
+use crate::matara::Agent;
 
 pub const TOOLS_SERVER: &str = "matara";
 
@@ -132,7 +132,7 @@ pub fn wake(pending: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Attachment, Station, Target, TargetProfile};
+    use crate::matara::{Attachment, Station, Target, TargetProfile};
 
     fn agent() -> Agent {
         Agent {
@@ -220,7 +220,7 @@ mod tests {
                 label: "Spec".into(),
                 size: Some(20),
                 sha256: Some("abc".into()),
-                url: "http://engine.example/work_items/w/attachments/abc".into(),
+                url: "http://matara.example/work_items/w/attachments/abc".into(),
             },
             Attachment {
                 label: "Docs".into(),
@@ -240,7 +240,7 @@ mod tests {
         let h = handoff(&a);
         assert!(
             h.contains(
-                "It is planned\n\nInputs attached to this item:\n- Spec (20 bytes, sha256 abc): http://engine.example/work_items/w/attachments/abc\n- Docs: https://example.com/docs\nA Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent: attach to each child the inputs it needs, and no others, with the `attachments` argument of `create_work_item`: a File input by its `file_sha256` (the sha256 shown above), a link by its `url`."
+                "It is planned\n\nInputs attached to this item:\n- Spec (20 bytes, sha256 abc): http://matara.example/work_items/w/attachments/abc\n- Docs: https://example.com/docs\nA Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent: attach to each child the inputs it needs, and no others, with the `attachments` argument of `create_work_item`: a File input by its `file_sha256` (the sha256 shown above), a link by its `url`."
             ),
             "{h}"
         );
@@ -257,7 +257,7 @@ mod tests {
         let t = first_turn(&with_inputs());
         assert!(t.starts_with("r\n\nInputs attached to this item"), "{t}");
         assert!(t.contains(
-            "- Spec (20 bytes, sha256 abc): http://engine.example/work_items/w/attachments/abc"
+            "- Spec (20 bytes, sha256 abc): http://matara.example/work_items/w/attachments/abc"
         ));
         assert!(t.contains("- Docs: https://example.com/docs"));
         assert!(t.contains("attach the same File to the child item you create"));

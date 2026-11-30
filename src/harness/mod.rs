@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     config::{Config, RUNNER_TOKEN, Secret},
-    engine::Profile,
+    matara::Profile,
     skills::Installed,
     spend::Spend,
 };
@@ -106,7 +106,7 @@ fn git_environment(process: AcpAgentConfig, config: &Config) -> AcpAgentConfig {
     // also survives Codex's default filtering of variables whose names contain KEY.
     let mut parameters = std::env::var("GIT_CONFIG_PARAMETERS").unwrap_or_default();
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    let prefix = format!("http.{}/", config.engine_url);
+    let prefix = format!("http.{}/", config.matara_url);
     for (key, value) in [
         (
             "extraHeader",

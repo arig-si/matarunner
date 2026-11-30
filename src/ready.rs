@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::engine::segment;
+use crate::matara::segment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {

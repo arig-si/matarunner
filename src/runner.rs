@@ -29,9 +29,9 @@ use tokio::sync::{Notify, watch};
 
 use crate::{
     config::{Config, Secret},
-    engine::{self, Agent as Assignment, Engine, Profile, StationApi, Woken},
     harness::{self, Harness, SystemPromptRoute, Tools, codex},
     heartbeat::Heartbeat,
+    matara::{self, Agent as Assignment, Matara, Profile, StationApi, Woken},
     prompt,
     ready::{Phase, Readiness},
     relay::Relay,
@@ -50,12 +50,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     )
     .await?;
     // Start the heartbeat and wake stream as soon as the item is known, even during Skill setup.
-    let http = engine::client(&config.runner_token)?;
+    let http = matara::client(&config.runner_token)?;
     let early = match config.work_item_id.as_deref().zip(config.run) {
         Some((id, run)) => Some(connect(http.clone(), &config, id, run)?),
         None => None,
     };
-    let station = StationApi::new(http.clone(), &config.engine_url, &config.station_id)?;
+    let station = StationApi::new(http.clone(), &config.matara_url, &config.station_id)?;
     // A cancel that arrives on the stream meanwhile ends the runner at once: there is nothing
     // to work on, so the Skills are not waited for and no session is started or reported.
     let mut cancelled = early.as_ref().map(|c| c.wakes.clone());
@@ -76,7 +76,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     ready.set(Phase::Waiting);
     // With no fixed item, wait for the listener or the actor file to supply it.
     let Connected {
-        engine,
+        matara,
         wakes,
         reopen,
         heartbeat,
@@ -90,7 +90,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     };
     // `_held` keeps the stream open through the give-up report below.
     let _held = wakes.clone();
-    let mut assignment = engine.agent().await?;
+    let mut assignment = matara.agent().await?;
     if assignment.station.id != config.station_id {
         return Err(format!(
             "Work Item {} is supplied by the Station {} ({}), not by the Station {} this runner was set up for",
@@ -103,17 +103,17 @@ pub async fn run(config: Config) -> Result<(), String> {
     if finished(&assignment) {
         return Ok(());
     }
-    engine
+    matara
         .localize_files(&mut assignment, &config.home.join("inputs"))
         .await?;
     // The session's actuals go to Matara from here on; whatever ends the runner early is
     // reported as a give-up, and waited on a little, before it exits.
-    let reporter = Reporter::start(engine.clone());
+    let reporter = Reporter::start(matara.clone());
     let r = work_on(
         config,
         ready,
         installed,
-        engine,
+        matara,
         assignment,
         reporter.clone(),
         (wakes, reopen, heartbeat),
@@ -126,9 +126,9 @@ pub async fn run(config: Config) -> Result<(), String> {
     r
 }
 
-/// Engine connections for the assigned Work Item.
+/// Matara connections for the assigned Work Item.
 struct Connected {
-    engine: Engine,
+    matara: Matara,
     wakes: watch::Receiver<Woken>,
     reopen: Arc<Notify>,
     heartbeat: Heartbeat,
@@ -141,12 +141,12 @@ fn connect(
     work_item_id: &str,
     run: i64,
 ) -> Result<Connected, String> {
-    let engine = Engine::new(http, &config.engine_url, work_item_id, run)?;
-    let heartbeat = Heartbeat::start(engine.clone(), config.heartbeat);
+    let matara = Matara::new(http, &config.matara_url, work_item_id, run)?;
+    let heartbeat = Heartbeat::start(matara.clone(), config.heartbeat);
     let reopen = Arc::new(Notify::new());
-    let wakes = engine.wakes_reopened_by(reopen.clone());
+    let wakes = matara.wakes_reopened_by(reopen.clone());
     Ok(Connected {
-        engine,
+        matara,
         wakes,
         reopen,
         heartbeat,
@@ -161,7 +161,7 @@ async fn work_on(
     config: Config,
     ready: Readiness,
     installed: skills::Installed,
-    engine: Engine,
+    matara: Matara,
     assignment: Assignment,
     reporter: Reporter,
     (wakes, reopen, heartbeat): (watch::Receiver<Woken>, Arc<Notify>, Heartbeat),
@@ -175,7 +175,7 @@ async fn work_on(
             .home
             .join("transcripts")
             .join(format!("{work_item_id}.jsonl")),
-        engine.clone(),
+        matara.clone(),
     );
     // An actor's later wakes: its connections did not survive the suspend, so beat at once
     // (a suspended actor beats no more, and Matara is waiting to hear from it again), reopen the
@@ -183,19 +183,19 @@ async fn work_on(
     if let Some(mut wakes) = ready.wakes()
         && config.work_item_from.is_some()
     {
-        let (engine, phase, reopen, reporter) = (
-            engine.clone(),
+        let (matara, phase, reopen, reporter) = (
+            matara.clone(),
             ready.setter(),
             reopen.clone(),
             reporter.clone(),
         );
         tokio::spawn(async move {
             while let Some(run) = wakes.recv().await {
-                engine.resume_run(run);
+                matara.resume_run(run);
                 heartbeat.now();
                 reopen.notify_one();
                 loop {
-                    match engine.agent().await {
+                    match matara.agent().await {
                         Ok(_) => {
                             reporter.again();
                             break;
@@ -221,7 +221,7 @@ async fn work_on(
         &config,
         &installed,
         &work_item_id,
-        &engine.mcp_url(),
+        &matara.mcp_url(),
     )?;
     let has = if harness.takes_skills {
         installed.names.clone()
@@ -273,7 +273,7 @@ async fn work_on(
             },
         ),
         transcript,
-        engine,
+        matara,
         assignment,
         profile,
         system,
@@ -360,7 +360,7 @@ struct Session {
     system_prompt: SystemPromptRoute,
     meter: Meter,
     transcript: Transcript,
-    engine: Engine,
+    matara: Matara,
     assignment: Assignment,
     profile: Profile,
     system: String,
@@ -469,7 +469,7 @@ impl Session {
         }
         if matches!(self.tools, Tools::ClaudeHttp) {
             req = req.mcp_servers(vec![McpServerDecl::Http(
-                McpServerHttp::new(prompt::TOOLS_SERVER, self.engine.mcp_url()).headers(vec![
+                McpServerHttp::new(prompt::TOOLS_SERVER, self.matara.mcp_url()).headers(vec![
                     HttpHeader::new(
                         "Authorization",
                         format!("Bearer {}", self.runner_token.expose()),
@@ -521,7 +521,7 @@ impl Session {
         } else {
             let builder = cx.build_session_from(req);
             let setup = if matches!(self.tools, Tools::OverAcp) {
-                let relay = Relay::new(self.engine.http(), self.engine.mcp_url());
+                let relay = Relay::new(self.matara.http(), self.matara.mcp_url());
                 builder
                     .with_mcp_server(McpServer::new_service(prompt::TOOLS_SERVER, relay, NullRun))
                     .map_err(|e| format!("cannot serve the work item tools over ACP: {e}"))?
@@ -541,7 +541,7 @@ impl Session {
         self.configure(cx, &session, options.unwrap_or_default())
             .await?;
         self.wakes.mark_unchanged();
-        let mut assignment = self.engine.agent().await?;
+        let mut assignment = self.matara.agent().await?;
         if finished(&assignment) {
             return Ok(());
         }
@@ -587,7 +587,7 @@ impl Session {
             });
             // In the background: a transcript that cannot be sent never holds up the turn.
             self.transcript.send();
-            match self.engine.spend(&usage).await {
+            match self.matara.spend(&usage).await {
                 Ok(r) => {
                     tracing::info!(turn, cost_usd = usage.cost_usd, estimate = usage.estimate, input_tokens = usage.input_tokens, output_tokens = usage.output_tokens, filed = %r["filed"], spend_report = %r["spend_report_id"], "Spend Report for the turn")
                 }
@@ -787,7 +787,7 @@ impl Session {
     /// each wake (a resume after a suspend is one) and at least each poll, and the turn goes
     /// at once when it is up. The Work Item is read at the start and on each wake or poll
     /// before the deadline. A wake also reports the status again. A read that fails is logged and tried
-    /// again at the next poll or wake: the engine being down does not end the wait.
+    /// again at the next poll or wake: Matara being down does not end the wait.
     /// Something new in the inbox does not end the wait: the turn sent again takes it in.
     async fn wait_until(
         &mut self,
@@ -798,7 +798,7 @@ impl Session {
         loop {
             if read {
                 self.wakes.mark_unchanged();
-                match self.engine.agent().await {
+                match self.matara.agent().await {
                     Ok(a) => {
                         self.assignment = a.clone();
                         if finished(&a) {
@@ -943,8 +943,8 @@ impl Session {
             }
             // Parked: nothing is pending, so the runner is idle until a wake or a poll. A
             // failure is only logged: the runner loses nothing by waiting unmarked.
-            if let Err(e) = self.engine.parked().await {
-                tracing::warn!(error = %e, "could not tell the engine that the runner is waiting");
+            if let Err(e) = self.matara.parked().await {
+                tracing::warn!(error = %e, "could not tell Matara that the runner is waiting");
             }
             woke = Some(self.wait(cx).await?);
         }
@@ -964,7 +964,7 @@ impl Session {
     async fn assignment_now(&mut self) -> Result<Assignment, String> {
         let mut last = String::new();
         for attempt in 0..=5u32 {
-            match self.engine.agent().await {
+            match self.matara.agent().await {
                 Ok(a) => {
                     self.assignment = a.clone();
                     return Ok(a);

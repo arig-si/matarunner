@@ -1,10 +1,10 @@
 # matarunner
 
 matarunner executes one Matara Work Item on behalf of its supplying Station.
-It connects to the Matara engine for the request, assigned Skills and input
+It connects to Matara for the request, assigned Skills and input
 files, then starts the agent harness selected by the Work Item's Profile.
 The runner drives the harness through the Agent Client Protocol (ACP) and
-reports progress, usage and transcripts to the engine.
+reports progress, usage and transcripts to Matara.
 [Matara concepts](https://github.com/arig-si/matara#concepts) · [ACP documentation](https://agentclientprotocol.com)
 
 ## Install and run
@@ -30,17 +30,17 @@ To install the runner binary directly, install the Rust toolchain pinned in
 cargo install --locked --path .
 ```
 
-To start the binary against a running engine, provide the Work Item and its
+To start the binary against a running Matara instance, provide the Work Item and its
 credential using the [environment settings](#configuration) and run
 `matarunner`. The selected Profile determines whether you need an ACP adapter
-on `PATH` or a remote ACP endpoint. The [model-free smoke test](#model-free-engine-smoke)
+on `PATH` or a remote ACP endpoint. The [model-free smoke test](#model-free-matara-smoke-test)
 shows a manual launch using the included test driver.
 
 ## What it does
 
-The Floor runtime assigns a Work Item and run number and supplies an item-bound bearer. The runner sends that bearer on every Engine request. JSON responses are under `data`. See the [Runner API](https://github.com/arig-si/matara/blob/main/docs/runner-api.md) for the wire contract.
+The Floor runtime assigns a Work Item and run number and supplies an item-bound bearer. The runner sends that bearer on every Matara request. JSON responses are under `data`. See the [Runner API](https://github.com/arig-si/matara/blob/main/docs/runner-api.md) for the wire contract.
 
-The Docker runtime reads launch details from the paginated Floor runs endpoint. It launches with `max(actual.run + 1, wanted.run)`, treating missing Actual as run 0. The first launch uses run 1 when Wanted starts at run 0. It reports running with that generation before creating the container and supplies the same run in `MATARUNNER_RUN`. The Engine accepts Actual, heartbeat and Session reports at or above stored `actual.run` and refuses lower generations with 409 and no state change. `wanted.run` requests a replacement and can differ from `actual.run`.
+The Docker runtime reads launch details from the paginated Floor runs endpoint. It launches with `max(actual.run + 1, wanted.run)`, treating missing Actual as run 0. The first launch uses run 1 when Wanted starts at run 0. It reports running with that generation before creating the container and supplies the same run in `MATARUNNER_RUN`. Matara accepts Actual, heartbeat and Session reports at or above stored `actual.run` and refuses lower generations with 409 and no state change. `wanted.run` requests a replacement and can differ from `actual.run`.
 
 The runtime copies the item bearer to `/run/matara/token` before starting the container, owned by UID 1000 with mode 0400, and points `MATARUNNER_RUNNER_TOKEN_FILE` there.
 
@@ -48,8 +48,8 @@ The runtime copies the item bearer to `/run/matara/token` before starting the co
 2. `GET /rest/v1/stations/{station_id}/setup` gives the Revision, assigned Skills and `load_on_start`. The runner downloads each archive from `GET /rest/v1/revisions/{revision_id}/skills/{name}`, checks its size and SHA-256, validates the archive and unpacks it into `<MATARUNNER_HOME>/skills/<name>`. A failed setup or Skill download ends startup.
 3. With `MATARUNNER_LISTEN` set, `GET /readyz` reports the phase. If no item ID was supplied at launch, use the private listener's `POST /work_item {"id":"…","run":1}` after readiness, with the assigned run in place of 1. The runner takes one assignment and uses the item bearer provisioned at startup. Start a new process with a new item bearer to assign a different item.
 4. `GET /rest/v1/items/{id}/agent` gives the Work Item, Station, profile and input Attachments, along with lifecycle and unread-inbox state. The runner checks the Station ID, builds the Station prompt and starts the profile's ACP harness with its model, effort and Matara tools. Accepted or cancelled items exit before another turn.
-5. The first prompt includes any assigned Skills to load, then the request or handoff instructions. External links stay as links and receive no bearer from the runner. The runner downloads Files from their exact item-relative paths on the configured Engine origin, with redirects disabled. Raw Skill and File downloads use `Accept: */*`. After checking size and SHA-256, the runner supplies File paths under `<MATARUNNER_HOME>/inputs/<item-id>/<sha256>`. The agent can pass a File to a child by `file_sha256`.
-6. After each turn, the runner sends transcript parts in the background, files spend once with `POST /rest/v1/items/{id}/spend`, and reads the item again. Spend is rounded half up to whole nanodollars, and token counts are capped at the engine's signed 64-bit limit. With inbox entries pending, the runner starts a turn asking the agent to read the inbox. Otherwise, it calls `PUT /rest/v1/items/{id}/parked` with an empty body and waits for a wake or the poll interval. A failed parked call is logged, and an agent read preserves the parked mark. On acceptance the runner refreshes the item and exits. On cancellation during a turn it cancels the prompt, files the final reports and exits.
+5. The first prompt includes any assigned Skills to load, then the request or handoff instructions. External links stay as links and receive no bearer from the runner. The runner downloads Files from their exact item-relative paths on the configured Matara origin, with redirects disabled. Raw Skill and File downloads use `Accept: */*`. After checking size and SHA-256, the runner supplies File paths under `<MATARUNNER_HOME>/inputs/<item-id>/<sha256>`. The agent can pass a File to a child by `file_sha256`.
+6. After each turn, the runner sends transcript parts in the background, files spend once with `POST /rest/v1/items/{id}/spend`, and reads the item again. Spend is rounded half up to whole nanodollars, and token counts are capped at Matara's signed 64-bit limit. With inbox entries pending, the runner starts a turn asking the agent to read the inbox. Otherwise, it calls `PUT /rest/v1/items/{id}/parked` with an empty body and waits for a wake or the poll interval. A failed parked call is logged, and an agent read preserves the parked mark. On acceptance the runner refreshes the item and exits. On cancellation during a turn it cancels the prompt, files the final reports and exits.
 
 7. A turn the harness fails (it answers the prompt with an error) is sent again in the same session, so nothing of the session is lost: the same prompt when the failed turn showed nothing of the agent's, else a short one, "Your last turn ended with an error: <first line>. Continue from where you stopped; do not repeat actions already done.", so that what ran before the error is not done twice; the failed turn's transcript and Spend Report go as for any turn first. Each decision is a `retry` line in the transcript.
    - A model limit or overload (the error says `429` or `529` standing on their own, not inside an id, `rate limit`, `overloaded`, `usage limit` or `too many requests`) is a wait on the model account, not a failure of the work: the runner reports `waiting` on `model_account` until the reset (see [Session reports](#session-reports)). The turn is sent again a second after the reset the error states (`reset after 50m47s`, `resets in 30 seconds`, `retry after 120`, ...), or else after 1 minute, doubled each time, at most 30 minutes. It waits by the wall clock, which goes on while the actor is suspended: the time is read again at each wake (a resume is one) and at least each poll, and the turn goes at once when it is up; a wake before then reports `waiting` again and sends nothing. It reads the Work Item when it starts to wait and after a wake that is not yet due, and stops as above when it is accepted or cancelled. Something new in the inbox does not end the wait: the turn sent again takes it in. At most `MATARUNNER_LIMIT_RETRIES` such retries of one turn. A stated reset is waited out however long it is, up to 8 days, with no cap of its own; a longer or unreadable one counts as none; a guessed wait gives up past `MATARUNNER_LIMIT_WAIT_SECONDS` from the turn's first failure. A read of the Work Item that fails during the wait is logged and tried again at the next poll or wake; it does not end the wait.
@@ -63,7 +63,7 @@ Before it exits, for any reason but a crash, it sends what is left of the transc
 
 The runner sends `PUT /rest/v1/items/{id}/heartbeat` every five seconds by default with `{"run": n}`, using the same assigned generation as the Session reporter. A beat waits up to five seconds. The next scheduled beat replaces a failed one.
 
-With `MATARUNNER_WORK_ITEM_FROM`, a Substrate actor reads the JSON assignment file on readiness probes. Supply the item ID and assigned run as in `{"id":"…","run":1}`. On resume, a newer run for the same item advances both reporters before the immediate beat. The runner refreshes the item from the Engine during the handshake.
+With `MATARUNNER_WORK_ITEM_FROM`, a Substrate actor reads the JSON assignment file on readiness probes. Supply the item ID and assigned run as in `{"id":"…","run":1}`. On resume, a newer run for the same item advances both reporters before the immediate beat. The runner refreshes the item from Matara during the handshake.
 
 The authenticated `GET /rest/v1/items/{id}/wake` stream takes `Accept: text/event-stream`. Its first `state` establishes a baseline. Changed states and each positive inbox frame wake the runner. The stream reconnects after interruption or 30 seconds of silence, with a 250 ms to 10 s backoff. The default poll fallback is 60 seconds.
 
@@ -93,19 +93,19 @@ The runner keeps everything of the session it sees over ACP, for every harness, 
 
 A string in a tool call's `content`, `rawInput` or `rawOutput` longer than 32 KiB is cut there, and any other string longer than 128 KiB, ending with `…[matarunner cut <n> of <total> bytes]`. A line still longer than 256 KiB keeps only `{sessionUpdate, cut}`.
 
-The runner uploads JSON bodies with `turn`, optional `attempt`, `file`, `from` and `jsonl` to `POST /rest/v1/items/{id}/transcript`. Parts end at complete lines and carry at most 1 MiB of raw UTF-8. The stable file UUID and byte offset let the engine deduplicate retries. The runner saves the upload offset beside its local JSONL file and retries unacknowledged parts after transport errors, 408, 429 and 5xx. Permanent refusals skip the part, and 401 stops uploads with that credential.
+The runner uploads JSON bodies with `turn`, optional `attempt`, `file`, `from` and `jsonl` to `POST /rest/v1/items/{id}/transcript`. Parts end at complete lines and carry at most 1 MiB of raw UTF-8. The stable file UUID and byte offset let Matara deduplicate retries. The runner saves the upload offset beside its local JSONL file and retries unacknowledged parts after transport errors, 408, 429 and 5xx. Permanent refusals skip the part, and 401 stops uploads with that credential.
 
 ## Harnesses
 
 | Harness | Reached by | Work item tools | System prompt | Spend |
 |---|---|---|---|---|
-| `claude-code` | spawns `claude-agent-acp` (npm `@agentclientprotocol/claude-agent-acp`) over stdio | MCP over HTTP, engine `/work_items/{id}/mcp` | `systemPrompt`, required | the difference of the cumulative USD in `usage_update.cost` |
-| `codex` | spawns `codex-acp` (npm `@agentclientprotocol/codex-acp`) over stdio, with the model proxy as its model provider | MCP over HTTP, engine `/work_items/{id}/mcp` | `systemPrompt`, required | the turn's tokens (`usage` on the prompt response) priced from `MATARUNNER_CODEX_PRICES`, reported as an estimate |
-| `remote-acp` | dials an ACP agent over ACP's Streamable HTTP or WebSocket transport, presenting a secret as `Authorization: Bearer` | MCP over ACP (`mcp/message`), relayed over an authenticated engine MCP session; the agent must declare `mcpCapabilities.acp` | `systemPrompt` when the agent declares it, else the first block of the first turn | whatever the agent reports: cumulative cost in `usage_update`, tokens on the prompt response; $0 when it reports nothing |
+| `claude-code` | spawns `claude-agent-acp` (npm `@agentclientprotocol/claude-agent-acp`) over stdio | MCP over HTTP, Matara `/work_items/{id}/mcp` | `systemPrompt`, required | the difference of the cumulative USD in `usage_update.cost` |
+| `codex` | spawns `codex-acp` (npm `@agentclientprotocol/codex-acp`) over stdio, with the model proxy as its model provider | MCP over HTTP, Matara `/work_items/{id}/mcp` | `systemPrompt`, required | the turn's tokens (`usage` on the prompt response) priced from `MATARUNNER_CODEX_PRICES`, reported as an estimate |
+| `remote-acp` | dials an ACP agent over ACP's Streamable HTTP or WebSocket transport, presenting a secret as `Authorization: Bearer` | MCP over ACP (`mcp/message`), relayed over an authenticated Matara MCP session; the agent must declare `mcpCapabilities.acp` | `systemPrompt` when the agent declares it, else the first block of the first turn | whatever the agent reports: cumulative cost in `usage_update`, tokens on the prompt response; $0 when it reports nothing |
 
 Codex references the bearer environment variable in its MCP configuration, including for file-based bootstrap. Claude Code receives the actual bearer in the private stdio ACP `session/new` HTTP server declaration and runs with `MCP_PROTOCOL_NEGOTIATION=legacy`. The `remote-acp` relay negotiates an authenticated upstream MCP session at `2025-11-25`, stripping downstream `params._meta` keys `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` from forwarded requests.
 
-The runner configures its spawned harnesses' Git environment to send the bearer only to the configured Engine origin, with redirects disabled for that origin. A remote ACP host runs its own shell commands and manages its own Git environment.
+The runner configures its spawned harnesses' Git environment to send the bearer only to the configured Matara origin, with redirects disabled for that origin. A remote ACP host runs its own shell commands and manages its own Git environment.
 
 `harness_settings` by harness:
 
@@ -128,7 +128,7 @@ The harnesses never hold a subscription or API key, only the model proxy's:
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `MATARUNNER_ENGINE_URL` | yes | HTTP(S) engine origin, such as `https://engine.example` |
+| `MATARUNNER_MATARA_URL` | yes | HTTP(S) Matara origin, such as `https://matara.example` |
 | `MATARUNNER_RUNNER_TOKEN_FILE` | yes | File containing the Work Item bearer. The runner trims surrounding whitespace |
 | `MATARUNNER_RUN` | fixed item | Assigned nonnegative launch generation |
 | `MATARUNNER_STATION_ID` | yes | The Station whose Skills the runner installs and whose Work Item it runs |
@@ -188,7 +188,7 @@ cargo build --locked
 cargo test --locked
 ```
 
-`tests/acceptance.rs` runs the runner and the scripted remote ACP driver against an authenticated pretend engine. `tests/setup.rs` covers readiness, Skill preparation and the spawned Claude Code adapter path using the same driver as a stdio stub.
+`tests/acceptance.rs` runs the runner and the scripted remote ACP driver against an authenticated Matara stub. `tests/setup.rs` covers readiness, Skill preparation and the spawned Claude Code adapter path using the same driver as a stdio stub.
 
 ### Test driver
 
@@ -206,12 +206,12 @@ TEST_DRIVER_SECRET="$ACP_SECRET" TEST_DRIVER_LISTEN=127.0.0.1:7070 cargo run --l
 
 `TEST_DRIVER_COST_PER_TURN` makes it report that many dollars per turn as cumulative `usage_update` cost. `TEST_DRIVER_FAIL_TURNS`, a JSON array of texts, fails the first prompts, one per text (a text starting with `after output:` once the agent has said something), with a JSON-RPC internal error carrying that text, the connection staying up, as Claude Code's adapter fails a turn the model refused. With `TEST_DRIVER_STDIO=1` (or `--stdio`) it is a spawned harness instead: ACP on stdin and stdout, declaring `mcpCapabilities.http` and ending each turn without calling tools, and it appends what it saw (its environment, `session/new` with its `_meta`, each prompt) as JSON lines to `TEST_DRIVER_RECORD`.
 
-### Model-free engine smoke
+### Model-free Matara smoke test
 
-Follow the engine's development setup through `mise exec -- mix setup` and
+Follow Matara's development setup through `mise exec -- mix setup` and
 owner bootstrap, then start it with `mise exec -- mix phx.server` from the
-Matara repository. This example uses the default engine port, 4000.
-[Engine setup](https://github.com/arig-si/matara#run-from-source)
+Matara repository. This example uses Matara's default port, 4000.
+[Matara setup](https://github.com/arig-si/matara#run-from-source)
 
 Use a disposable Work Order whose root item's selected Profile uses
 `remote-acp`, model `smoke` and empty harness settings. The test driver acts
@@ -221,7 +221,7 @@ own terminal.
 
 ```sh
 cargo build --locked -p matarunner -p test-driver
-export TEST_DRIVER_SECRET=local-engine-smoke
+export TEST_DRIVER_SECRET=local-matara-smoke
 TEST_DRIVER_LISTEN=127.0.0.1:7070 target/debug/test-driver
 ```
 
@@ -232,12 +232,12 @@ item, save it in a file readable only by your user, and set `TOKEN_FILE` to
 that file's path. [Runtime API](https://github.com/arig-si/matara/blob/main/docs/runtime-api.md)
 
 ```sh
-MATARUNNER_ENGINE_URL=http://localhost:4000 \
+MATARUNNER_MATARA_URL=http://localhost:4000 \
   MATARUNNER_RUNNER_TOKEN_FILE="$TOKEN_FILE" \
   MATARUNNER_WORK_ITEM_ID="$ITEM_ID" MATARUNNER_STATION_ID="$STATION_ID" \
   MATARUNNER_RUN="$RUN" MATARUNNER_HOME="$(mktemp -d)" \
   MATARUNNER_REMOTE_ACP_URL=http://localhost:7070/acp \
-  MATARUNNER_REMOTE_ACP_SECRET=local-engine-smoke target/debug/matarunner
+  MATARUNNER_REMOTE_ACP_SECRET=local-matara-smoke target/debug/matarunner
 ```
 
 Check that the item projection's `heard.run` equals `$RUN` and the driver logs an `event: tools` record with `work_item`, `inbox`, `create_repository` and `repositories`. Accept the driver's result so the runner exits. The stdio test driver only records its MCP configuration and is unsuitable for checking tool discovery.

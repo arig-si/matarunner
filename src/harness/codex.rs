@@ -123,7 +123,7 @@ mod tests {
     fn points_codex_at_the_model_proxy_without_its_key() {
         let toml = config_toml(
             "http://proxy.example:8317",
-            "http://engine.example/work_items/w/mcp",
+            "http://matara.example/work_items/w/mcp",
         );
         assert!(toml.starts_with("model_provider = \"matara\"\n"), "{toml}");
         assert!(toml.contains("[model_providers.matara]\n"), "{toml}");
@@ -154,7 +154,7 @@ mod tests {
                 settings,
                 &home,
                 &home.join("skills-src"),
-                "http://engine.example/work_items/w/mcp",
+                "http://matara.example/work_items/w/mcp",
             )
             .unwrap()
         };
@@ -183,7 +183,7 @@ mod tests {
     fn runs_commands_unasked_and_unsandboxed() {
         let toml = config_toml(
             "http://proxy.example:8317",
-            "http://engine.example/work_items/w/mcp",
+            "http://matara.example/work_items/w/mcp",
         );
         assert!(toml.contains("approval_policy = \"never\"\n"), "{toml}");
         assert!(
@@ -205,14 +205,14 @@ mod tests {
             &home,
             "http://proxy.example:8317",
             &skills,
-            "http://engine.example/work_items/w/mcp",
+            "http://matara.example/work_items/w/mcp",
         )
         .unwrap();
         write_home(
             &home,
             "http://proxy.example:8317",
             &skills,
-            "http://engine.example/work_items/w/mcp",
+            "http://matara.example/work_items/w/mcp",
         )
         .unwrap();
         assert!(home.join("skills/one/SKILL.md").exists());

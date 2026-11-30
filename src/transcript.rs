@@ -1,5 +1,5 @@
 //! The session's transcript: every `SessionUpdate` of the session, in order, as JSON lines
-//! in a file under `MATARUNNER_HOME`, sent to the engine at the end of each turn.
+//! in a file under `MATARUNNER_HOME`, sent to Matara at the end of each turn.
 //!
 //! A line is `{"at", "turn", "session", "kind", ...}`: `kind` is `prompt` (the blocks the
 //! runner sent, under `prompt`), `update` (the `SessionUpdate` as ACP serialises it, under
@@ -12,7 +12,7 @@
 //! Nothing here fails or holds up a turn: the turn only appends to memory, a task of its own
 //! writes the file and another sends it, and a write or an upload that fails is logged. The
 //! bytes not sent yet go with the next upload. The file, an id of it (`<file>.id`) and how
-//! much of it the engine has (`<file>.uploaded`) stay on disk, so a runner started again
+//! much of it Matara has (`<file>.uploaded`) stay on disk, so a runner started again
 //! on the same disk sends what the last one did not, and a part sent twice is kept once.
 
 use std::{
@@ -30,7 +30,7 @@ use tokio::{
     task::{JoinHandle, spawn_blocking},
 };
 
-use crate::engine::{Engine, ReportError};
+use crate::matara::{Matara, ReportError};
 
 /// A tool call's output (or input) string is cut past this many bytes.
 pub const TOOL_STRING_MAX: usize = 32 * 1024;
@@ -38,7 +38,7 @@ pub const TOOL_STRING_MAX: usize = 32 * 1024;
 pub const STRING_MAX: usize = 128 * 1024;
 /// A line longer than this after the cuts keeps only its kind and size.
 pub const LINE_MAX: usize = 256 * 1024;
-/// Raw UTF-8 bytes per engine upload.
+/// Raw UTF-8 bytes per Matara upload.
 pub const PART_MAX: usize = 1024 * 1024;
 /// How long the runner waits for the last upload before it exits.
 const FINISH_WITHIN: Duration = Duration::from_secs(5);
@@ -64,10 +64,10 @@ pub struct Transcript {
 }
 
 struct Sender {
-    engine: Engine,
+    matara: Matara,
     path: PathBuf,
     file_id: String,
-    /// Bytes of the file the engine has.
+    /// Bytes of the file Matara has.
     sent: u64,
     unauthorized: bool,
     /// The exact unacknowledged part, beginning at `sent`.
@@ -84,7 +84,7 @@ struct PendingPart {
 impl Transcript {
     /// The transcript at `path`, kept as it is when a runner before this one left it there (cut
     /// to its last whole line). Must be called inside the Tokio runtime.
-    pub fn open(path: PathBuf, engine: Engine) -> Self {
+    pub fn open(path: PathBuf, matara: Matara) -> Self {
         let (file, len) = match open_file(&path) {
             Ok(r) => (Some(r.0), r.1),
             Err(e) => {
@@ -121,7 +121,7 @@ impl Transcript {
         });
         Transcript {
             sender: Arc::new(Mutex::new(Sender {
-                engine,
+                matara,
                 path: path.clone(),
                 file_id,
                 sent,
@@ -183,7 +183,7 @@ impl Transcript {
         self.pending.extend_from_slice(line.as_bytes());
     }
 
-    /// Hands the turn's lines to the writer and sends what the engine does not have yet, in
+    /// Hands the turn's lines to the writer and sends what Matara does not have yet, in
     /// the background: the turn goes on at once. Uploads run one at a time, in order.
     pub fn send(&mut self) {
         let data = std::mem::take(&mut self.pending);
@@ -341,7 +341,7 @@ impl Sender {
                 self.note().await;
             }
             match self
-                .engine
+                .matara
                 .transcript(send.turn, send.attempt, &self.file_id, self.sent, part)
                 .await
             {
@@ -349,10 +349,10 @@ impl Sender {
                     tracing::debug!(turn = send.turn, bytes = n, "sent a part of the transcript")
                 }
                 Err(ReportError::Refused(e)) => {
-                    tracing::warn!(turn = send.turn, bytes = n, error = %e, "the engine will not keep this part of the transcript; going on without it");
+                    tracing::warn!(turn = send.turn, bytes = n, error = %e, "Matara will not keep this part of the transcript; going on without it");
                 }
                 Err(ReportError::Unauthorized(e)) => {
-                    tracing::warn!(error = %e, "the engine refused the runner credential for transcripts");
+                    tracing::warn!(error = %e, "Matara refused the runner credential for transcripts");
                     self.unauthorized = true;
                     return;
                 }
@@ -367,7 +367,7 @@ impl Sender {
         }
     }
 
-    /// Notes on disk how much the engine has (and the part to send again), by a rename so
+    /// Notes on disk how much Matara has (and the part to send again), by a rename so
     /// that a crash leaves the old note or the new one.
     async fn note(&self) {
         let (path, text) = (
@@ -671,7 +671,7 @@ mod tests {
         seen: Arc<StdMutex<Vec<Seen>>>,
     }
 
-    /// An engine that answers the uploads with `answers` in turn, then 200, or never.
+    /// A Matara stub that answers the uploads with `answers` in turn, then 200, or never.
     fn serve(answers: &[u16], hang: bool) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -734,8 +734,8 @@ mod tests {
     fn open(path: &Path, s: &Server) -> Transcript {
         Transcript::open(
             path.to_owned(),
-            Engine::new(
-                crate::engine::client(&crate::config::Secret("test".into())).unwrap(),
+            Matara::new(
+                crate::matara::client(&crate::config::Secret("test".into())).unwrap(),
                 &s.url,
                 "item",
                 0,

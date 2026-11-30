@@ -38,7 +38,7 @@ pub const CHILD: &str = "01900000-0000-7000-8000-0000000000c1";
 pub const CUSTOMER: &str = "omega";
 pub const REJECTION: &str = "Say it in full";
 pub const AMENDMENT: &str = "Plan only the launch day";
-const TOKEN: &str = "engine-test-token";
+const TOKEN: &str = "matara-test-token";
 pub const FILE_DIGEST: &str = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
 pub const STATION: &str = "st-1";
 
@@ -79,7 +79,7 @@ pub struct Floor {
     pub sessions: Vec<Value>,
     /// Each session report refused, with the status it got.
     pub refused_sessions: Vec<(u16, Value)>,
-    /// Answer Session reports with 502 while the engine is unavailable.
+    /// Answer Session reports with 502 while Matara is unavailable.
     pub session_down: bool,
     /// Answer every `PUT /session` with this status and a problem body, as Matara's 422.
     pub refuse_sessions_with: Option<u16>,
@@ -92,7 +92,7 @@ pub struct Floor {
     pub agent_reads: usize,
     /// Each heartbeat that arrived, answered or not.
     pub heartbeats: Vec<Beat>,
-    /// Answer `PUT /heartbeat` with this status and a problem body, as a engine that
+    /// Answer `PUT /heartbeat` with this status and a problem body, as a Matara instance that
     /// fails; 204 when unset.
     pub heartbeat_status: Option<u16>,
     /// Each time a wake stream opened or closed, with the number open after it, and the number
@@ -100,7 +100,7 @@ pub struct Floor {
     pub links: Vec<(std::time::Instant, usize, usize)>,
 }
 
-/// One heartbeat as the fake engine saw it.
+/// One heartbeat as the Matara stub saw it.
 #[derive(Debug, Clone)]
 pub struct Beat {
     pub at: std::time::Instant,
@@ -117,7 +117,7 @@ pub struct Beat {
 pub struct Fake {
     pub floor: Arc<Mutex<Floor>>,
     wake: Arc<watch::Sender<u64>>,
-    /// Bumped to end every open wake stream from engine' side.
+    /// Bumped to end every open wake stream from Matara's side.
     cut: Arc<watch::Sender<u64>>,
     agent: Arc<Value>,
 }
@@ -145,7 +145,7 @@ impl Drop for Link {
 }
 
 impl Fake {
-    /// Ends every open wake stream, as a engine that drops its connections.
+    /// Ends every open wake stream, as a Matara instance that drops its connections.
     pub fn cut_wakes(&self) {
         self.cut.send_modify(|n| *n += 1);
     }
@@ -214,7 +214,7 @@ impl Fake {
         self.floor.lock().unwrap().usage.clone()
     }
 
-    /// The transcript as engine was sent it, one JSON value a line.
+    /// The transcript as it was sent to Matara, one JSON value a line.
     pub fn transcript(&self) -> Vec<Value> {
         self.floor
             .lock()
@@ -390,7 +390,7 @@ async fn agent(State(f): State<Fake>) -> Response {
     Json(json!({"data": a})).into_response()
 }
 
-/// Engine `PUT /rest/v1/items/{id}/session`.
+/// Matara `PUT /rest/v1/items/{id}/session`.
 async fn session(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let refuse = |floor: &mut Floor, status: u16, body: Value| {
@@ -417,7 +417,7 @@ async fn session(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     Json(json!({"data": {"session": body}})).into_response()
 }
 
-/// Engine `PUT /rest/v1/items/{id}/heartbeat`.
+/// Matara `PUT /rest/v1/items/{id}/heartbeat`.
 async fn heartbeat(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let beat = Beat {
@@ -827,7 +827,7 @@ pub fn spawn(
     std::fs::write(&token_file, TOKEN).unwrap();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_matarunner"));
     cmd.env_clear()
-        .env("MATARUNNER_ENGINE_URL", floor_url)
+        .env("MATARUNNER_MATARA_URL", floor_url)
         .env("MATARUNNER_STATION_ID", STATION)
         .env("MATARUNNER_RUNNER_TOKEN_FILE", token_file)
         .env("MATARUNNER_RUN", "1")

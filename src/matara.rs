@@ -82,7 +82,7 @@ pub struct Target {
     pub profiles: Vec<TargetProfile>,
 }
 
-/// An input of the Work Item: a link, or a File served by the engine.
+/// An input of the Work Item: a link, or a File served by Matara.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Attachment {
     pub label: String,
@@ -171,7 +171,7 @@ pub struct Woken {
 }
 
 #[derive(Clone)]
-pub struct Engine {
+pub struct Matara {
     http: reqwest::Client,
     root: String,
     item: String,
@@ -192,7 +192,7 @@ pub fn client(token: &Secret) -> Result<reqwest::Client, String> {
             (ACCEPT, HeaderValue::from_static("application/json")),
         ]))
         .build()
-        .map_err(|e| format!("cannot build the engine HTTP client: {e}"))
+        .map_err(|e| format!("cannot build the Matara HTTP client: {e}"))
 }
 
 async fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, String> {
@@ -213,7 +213,7 @@ async fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, St
             )
         })
         .unwrap_or_default();
-    Err(format!("engine could not {what}: {status} {detail}"))
+    Err(format!("Matara could not {what}: {status} {detail}"))
 }
 
 #[derive(Deserialize)]
@@ -231,11 +231,11 @@ async fn data<T: serde::de::DeserializeOwned>(
         .json::<Envelope<T>>()
         .await
         .map(|envelope| envelope.data)
-        .map_err(|e| format!("cannot decode the engine response to {what}: {e}"))
+        .map_err(|e| format!("cannot decode Matara's response to {what}: {e}"))
 }
 
 fn unreachable(error: reqwest::Error) -> String {
-    format!("cannot reach the engine: {error}")
+    format!("cannot reach Matara: {error}")
 }
 
 pub(crate) fn segment(value: &str) -> Result<&str, String> {
@@ -246,7 +246,7 @@ pub(crate) fn segment(value: &str) -> Result<&str, String> {
     {
         Ok(value)
     } else {
-        Err("invalid engine path segment".to_owned())
+        Err("invalid Matara path segment".to_owned())
     }
 }
 
@@ -277,7 +277,7 @@ impl StationApi {
         )
         .await?;
         if setup.station_id != self.station {
-            return Err("engine setup names a different Station".into());
+            return Err("Matara setup names a different Station".into());
         }
         Ok(setup)
     }
@@ -312,20 +312,20 @@ async fn download(
         let chunk = chunk.map_err(unreachable)?;
         if bytes.len() as u64 + chunk.len() as u64 > size {
             return Err(format!(
-                "engine sent more than {size} bytes while trying to {what}"
+                "Matara sent more than {size} bytes while trying to {what}"
             ));
         }
         bytes.extend_from_slice(&chunk);
     }
     if bytes.len() as u64 != size {
         return Err(format!(
-            "engine sent fewer than {size} bytes while trying to {what}"
+            "Matara sent fewer than {size} bytes while trying to {what}"
         ));
     }
     Ok(bytes)
 }
 
-impl Engine {
+impl Matara {
     pub fn new(
         http: reqwest::Client,
         root: &str,
@@ -368,7 +368,7 @@ impl Engine {
         )
         .await?;
         if agent.work_item_id != self.item {
-            return Err("engine agent view names a different Work Item".into());
+            return Err("Matara agent view names a different Work Item".into());
         }
         Ok(agent)
     }
@@ -383,11 +383,11 @@ impl Engine {
                 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
                 || attachment.url != path
             {
-                return Err("invalid engine File attachment path or digest".into());
+                return Err("invalid Matara File attachment path or digest".into());
             }
             let size = attachment
                 .size
-                .ok_or("engine File attachment has no size")?;
+                .ok_or("Matara File attachment has no size")?;
             let bytes = download(
                 self.http
                     .get(format!("{}{path}", self.root))
@@ -405,7 +405,7 @@ impl Engine {
                     .map(|b| format!("{b:02x}"))
                     .collect();
                 if !actual.eq_ignore_ascii_case(&digest) {
-                    return Err("engine File attachment digest mismatch".to_owned());
+                    return Err("Matara File attachment digest mismatch".to_owned());
                 }
                 let path = dir.join(digest);
                 std::fs::create_dir_all(&dir)
@@ -564,11 +564,11 @@ impl Engine {
             .map_err(|_| "timed out opening the wake stream".to_owned())?
             .map_err(unreachable)?;
         if r.status() == reqwest::StatusCode::UNAUTHORIZED {
-            tracing::warn!("the engine refused the runner credential for the wake stream");
+            tracing::warn!("Matara refused the runner credential for the wake stream");
             return Ok(true);
         }
         if !r.status().is_success() {
-            return Err(format!("engine could not stream wakes: {}", r.status()));
+            return Err(format!("Matara could not stream wakes: {}", r.status()));
         }
         let mut body = r.bytes_stream();
         let mut buf = String::new();
@@ -631,9 +631,7 @@ async fn report(request: reqwest::RequestBuilder, what: &str) -> Result<(), Repo
         .json::<Envelope<serde_json::Value>>()
         .await
         .map(|_| ())
-        .map_err(|e| {
-            ReportError::Retry(format!("cannot decode the engine response to {what}: {e}"))
-        })
+        .map_err(|e| ReportError::Retry(format!("cannot decode Matara's response to {what}: {e}")))
 }
 
 /// Round the decimal USD value, avoiding a second floating point rounding at the half-nanodollar boundary.
@@ -755,7 +753,7 @@ mod tests {
     fn reads_the_attachments() {
         let a: Agent = serde_json::from_value(serde_json::json!({
             "work_item_id": "w", "title": "t", "request": "r", "state": "in_work", "pending": 0,
-            "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://engine.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
+            "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://matara.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
             "station": {"id": "s", "name": "n"}
         }))
         .unwrap();
