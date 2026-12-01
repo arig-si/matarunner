@@ -2,6 +2,8 @@
 
 > Looking to install and use Matara? Start at the [quickstart](https://arig-si.github.io/getting-started/quickstart/). This repository is one of Matara's components; the stack started by the `matara` command downloads and runs it for you when a Station uses the default runner image.
 
+> Found a bug or have an idea for this component? Open an issue in [arig-si/matara-ce](https://github.com/arig-si/matara-ce/issues). This repository does not take issues; report security problems privately through its Security tab.
+
 Connecting matarunner to an existing Matara? See [Configuration](#configuration). Changing matarunner? See [Development](#development).
 
 matarunner executes one Matara Work Item on behalf of its supplying Station.
