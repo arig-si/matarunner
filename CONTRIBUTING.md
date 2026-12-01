@@ -24,8 +24,8 @@ Signed-off-by: Ada Lovelace <ada@example.com>
 
 Use your real name. To sign off commits you already made, run `git commit --amend -s` for the last one, or `git rebase --signoff main` for a branch.
 
-## Sign off the pull request
+## Pull requests
 
-Pull requests are squash-merged, and the pull request description becomes the commit message on `main`. End the description with the `Signed-off-by` lines of the pull request's commits, one line per person, so the commit on `main` keeps every sign-off.
+Pull requests are squash-merged, with the pull request description as the commit message on `main`. GitHub adds each commit's `Signed-off-by` line to that commit. The required `dco` check fails when a commit is not signed off by its author.
 
-The `dco` check must pass before a pull request can merge. It checks that every commit is signed off by its author and that the description carries each of those `Signed-off-by` lines. When a line is missing, the check's log lists the lines to add. Editing the description runs the check again.
+To bring a pull request up to date, merge `main` into it; the check skips merge commits. Don't rebase commits you already pushed.
