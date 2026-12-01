@@ -29,3 +29,9 @@ Use your real name. To sign off commits you already made, run `git commit --amen
 Pull requests are squash-merged, with the pull request description as the commit message on `main`. GitHub adds each commit's `Signed-off-by` line to that commit. The required `dco` check fails when a commit is not signed off by its author.
 
 To bring a pull request up to date, merge `main` into it; the check skips merge commits. Don't rebase commits you already pushed.
+
+## Changelog
+
+Add a line for your change under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), in the group that fits (Added, Changed, Deprecated, Removed, Fixed, Security). Write it for people who use Matara, and end it with the pull request number. The required `changelog` check fails when a pull request leaves CHANGELOG.md untouched. For a change users won't notice, such as CI or a typo, a maintainer adds the `no changelog` label instead.
+
+At release, the version-bump pull request renames `[Unreleased]` to the version and date, and the release workflow puts that section at the top of the GitHub Release.
