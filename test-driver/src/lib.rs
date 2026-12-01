@@ -246,7 +246,9 @@ fn agent(d: Arc<Driver>) -> impl agent_client_protocol::ConnectTo<Client> {
                         d.record.push(json!({"event": "prompt", "session": r.session_id.to_string(), "text": texts(&r.prompt), "failed": message}));
                         // A text that starts with `after output:` fails once the agent said something.
                         if let Some(rest) = message.strip_prefix("after output:") {
-                            d.say(&cx, &r.session_id.to_string(), "Working on it.".into())?;
+                            let sid = r.session_id.to_string();
+                            d.say(&cx, &sid, "Working ".into())?;
+                            d.say(&cx, &sid, "on it.".into())?;
                             return responder.respond_with_error(
                                 agent_client_protocol::Error::internal_error()
                                     .data(rest.trim().to_owned()),

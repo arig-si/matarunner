@@ -136,7 +136,9 @@ The runner keeps everything of the session it sees over ACP, for every harness, 
 - `kind: "turn_end"`, `end`: `{stop_reason, usage}` or `{error, usage}`, `usage` is the turn’s measured usage;
 - `kind: "retry"`, `retry`: after a turn that ended with an error, `{cause, retry, of, wait_seconds, retry_at, error}` when it is sent again, or `{cause, gave_up: true, why, error}` when the runner gives up; `cause` is `model_limit` or `failure`, `error` the error's first line.
 
-A string in a tool call's `content`, `rawInput` or `rawOutput` longer than 32 KiB is cut there, and any other string longer than 128 KiB, ending with `…[matarunner cut <n> of <total> bytes]`. A line still longer than 256 KiB keeps only `{sessionUpdate, cut}`.
+Consecutive `agent_message_chunk` or `agent_thought_chunk` updates with text of the same type and optional `messageId` in the same turn and session share one `update` line. The line keeps the first chunk's `at` and update fields, with the joined text in `content.text`. Any intervening record ends the run, and non-text updates have their own lines. The runner also flushes pending text when a turn ends, fails, or is cut short.
+
+A string in a tool call's `content`, `rawInput` or `rawOutput` longer than 32 KiB is cut there, and any other string longer than 128 KiB, ending with `…[matarunner cut <n> of <total> bytes]`. For joined text, the string limit applies across all chunks and the marker counts the full run. If the resulting JSON line still exceeds 256 KiB, its payload is reduced to `{sessionUpdate, cut}`.
 
 The runner uploads JSON bodies with `turn`, optional `attempt`, `file`, `from` and `jsonl` to `POST /rest/v1/items/{id}/transcript`. Parts end at complete lines and carry at most 1 MiB of raw UTF-8. The stable file UUID and byte offset let Matara deduplicate retries. The runner saves the upload offset beside its local JSONL file and retries unacknowledged parts after transport errors, 408, 429 and 5xx. Permanent refusals skip the part, and 401 stops uploads with that credential.
 

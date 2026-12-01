@@ -348,7 +348,7 @@ async fn work_on(
         session_meta,
         takes_skills: _,
     } = harness;
-    let session = Session {
+    let mut session = Session {
         harness: name,
         runner_token: config.runner_token.clone(),
         mcp_servers,
@@ -389,6 +389,9 @@ async fn work_on(
     let updates = approvals.clone();
     let connection_approvals = approvals.clone();
     let closing = approvals.clone();
+    let mut transcript_finished = false;
+    let in_connection = &mut session;
+    let finished_transcript = &mut transcript_finished;
     let connection = Client
         .v1()
         .name("matarunner")
@@ -416,7 +419,8 @@ async fn work_on(
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
             connection_approvals.start();
-            let r = session.drive(cx).await;
+            let r = in_connection.drive(cx).await;
+            *finished_transcript = true;
             let _ = done_tx.send(r.clone());
             Ok(r)
         });
@@ -440,18 +444,24 @@ async fn work_on(
     };
     approvals.stop();
     drop(connection);
-    let Some(outcome) = outcome else {
-        approvals.finish().await;
-        return Err(WorkExit::Signal);
+    let result = match outcome {
+        Some(outcome) => {
+            let result = outcome
+                .map_err(|e| format!("the {name} harness failed: {e}"))
+                .and_then(|r| r);
+            if let Err(e) = &result {
+                reporter.give_up(&retry::first_line(e), None);
+            }
+            result.map_err(WorkExit::Failed)
+        }
+        None => Err(WorkExit::Signal),
     };
-    let result = outcome
-        .map_err(|e| format!("the {name} harness failed: {e}"))
-        .and_then(|r| r);
-    if let Err(e) = &result {
-        reporter.give_up(&retry::first_line(e), None);
+    if !transcript_finished {
+        // A signal or a connection error can interrupt the session before its cleanup.
+        session.transcript.finish().await;
     }
     approvals.finish().await;
-    result.map_err(WorkExit::Failed)
+    result
 }
 
 /// How long the connection to a harness has to close once the session is over.
@@ -541,7 +551,7 @@ fn text(s: impl Into<String>) -> ContentBlock {
 
 impl Session {
     /// The session, then the rest of its transcript sent, however the session ended.
-    async fn drive(mut self, cx: ConnectionTo<Agent>) -> Result<(), String> {
+    async fn drive(&mut self, cx: ConnectionTo<Agent>) -> Result<(), String> {
         let r = tokio::select! {
             biased;
             () = cx.incoming_closed() => Err(format!("lost the {} harness connection", self.harness)),
@@ -550,7 +560,8 @@ impl Session {
         // Retries spent or the harness lost: Matara hears it before the runner exits, while
         // the rest of the transcript goes and the harness closes; `run` waits for it.
         if let Err(e) = &r {
-            let turn = (self.transcript.turn > 0).then_some(self.transcript.turn);
+            let turn = self.transcript.turn();
+            let turn = (turn > 0).then_some(turn);
             self.reporter.give_up(&retry::first_line(e), turn);
         }
         self.approvals.stop();
@@ -696,7 +707,7 @@ impl Session {
                 conversation.save(&path)?;
             }
             tracing::info!(turn, "turn started");
-            self.transcript.turn = turn;
+            self.transcript.set_turn(turn);
             self.transcript.attempt = self.assignment.attempt;
             self.transcript.prompt(&blocks);
             self.reporter.report(Status::Working { turn });

@@ -1,5 +1,6 @@
-//! The session's transcript: every `SessionUpdate` of the session, in order, as JSON lines
-//! in a file under `MATARUNNER_HOME`, sent to Matara at the end of each turn.
+//! The session's transcript: ordered `SessionUpdate`s as JSON lines in a file under
+//! `MATARUNNER_HOME`, sent to Matara at the end of each turn. Consecutive text chunks of
+//! the same message or thought are joined before applying the line and string limits.
 //!
 //! A line is `{"at", "turn", "session", "kind", ...}`: `kind` is `prompt` (the blocks the
 //! runner sent, under `prompt`), `update` (the `SessionUpdate` as ACP serialises it, under
@@ -47,6 +48,7 @@ pub struct Transcript {
     path: PathBuf,
     /// Lines of the turn, not handed to the writer yet.
     pending: Vec<u8>,
+    pending_text: Option<PendingText>,
     /// The writer of the file; `None` when there is no file to write.
     writer: Option<mpsc::UnboundedSender<Vec<u8>>>,
     /// Bytes written to the file, as the writer has done so (`u64::MAX` once it failed).
@@ -54,13 +56,58 @@ pub struct Transcript {
     /// Bytes in the file and in `pending`.
     written: u64,
     session: String,
-    pub turn: u64,
+    turn: u64,
     /// The attempt the runner runs for; 0 when it does not know.
     pub attempt: u64,
     last_turn: u64,
     sender: Arc<Mutex<Sender>>,
     sending: Option<JoinHandle<()>>,
     finish_within: Duration,
+}
+
+struct PendingText {
+    at: String,
+    update: Value,
+    prefix: String,
+    total: usize,
+}
+
+impl PendingText {
+    fn append(&mut self, text: &str) {
+        // Once a character is cut, later chunks cannot become part of the prefix.
+        if self.total == self.prefix.len() {
+            let available = (STRING_MAX - self.prefix.len()).min(text.len());
+            self.prefix
+                .push_str(&text[..text.floor_char_boundary(available)]);
+        }
+        self.total = self.total.saturating_add(text.len());
+    }
+
+    fn matches(&self, update: &Value) -> bool {
+        self.update["sessionUpdate"] == update["sessionUpdate"]
+            && self.update.get("messageId") == update.get("messageId")
+    }
+
+    fn line(mut self, turn: u64, session: &str) -> String {
+        // Limit the rest of the update before inserting the already limited text.
+        limit_strings(&mut self.update);
+        mark_cut(&mut self.prefix, self.total);
+        self.update["content"]["text"] = Value::String(self.prefix);
+        encode_line(&self.at, turn, session, "update", "update", self.update)
+    }
+}
+
+fn chunk_text(update: &Value) -> Option<&str> {
+    let content = &update["content"];
+    if matches!(
+        update["sessionUpdate"].as_str(),
+        Some("agent_message_chunk" | "agent_thought_chunk")
+    ) && content["type"] == "text"
+    {
+        content["text"].as_str()
+    } else {
+        None
+    }
 }
 
 struct Sender {
@@ -130,6 +177,7 @@ impl Transcript {
             })),
             path,
             pending: Vec::new(),
+            pending_text: None,
             writer,
             flushed,
             written: len,
@@ -152,7 +200,21 @@ impl Transcript {
     }
 
     pub fn set_session(&mut self, id: &str) {
-        id.clone_into(&mut self.session);
+        if self.session != id {
+            self.flush_text();
+            id.clone_into(&mut self.session);
+        }
+    }
+
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
+    pub fn set_turn(&mut self, turn: u64) {
+        if self.turn != turn {
+            self.flush_text();
+            self.turn = turn;
+        }
     }
 
     pub fn prompt(&mut self, blocks: &impl serde::Serialize) {
@@ -161,8 +223,39 @@ impl Transcript {
     }
 
     pub fn update(&mut self, update: &impl serde::Serialize) {
-        let v = serde_json::to_value(update).unwrap_or(Value::Null);
-        self.line("update", "update", v);
+        if self.writer.is_none() {
+            return;
+        }
+        let at = now_rfc3339();
+        let mut update = serde_json::to_value(update).unwrap_or(Value::Null);
+        let Some(text) = chunk_text(&update) else {
+            self.flush_text();
+            self.append_line(shape(
+                &at,
+                self.turn,
+                &self.session,
+                "update",
+                "update",
+                update,
+            ));
+            return;
+        };
+        if let Some(pending) = &mut self.pending_text
+            && pending.matches(&update)
+        {
+            pending.append(text);
+            return;
+        }
+        self.flush_text();
+        let text = update["content"]["text"].take();
+        let mut pending = PendingText {
+            at,
+            update,
+            prefix: String::new(),
+            total: 0,
+        };
+        pending.append(text.as_str().unwrap());
+        self.pending_text = Some(pending);
     }
 
     pub fn turn_end(&mut self, end: Value) {
@@ -178,7 +271,24 @@ impl Transcript {
         if self.writer.is_none() {
             return;
         }
-        let line = shape(&now_rfc3339(), self.turn, &self.session, kind, field, value);
+        self.flush_text();
+        self.append_line(shape(
+            &now_rfc3339(),
+            self.turn,
+            &self.session,
+            kind,
+            field,
+            value,
+        ));
+    }
+
+    fn flush_text(&mut self) {
+        if let Some(pending) = self.pending_text.take() {
+            self.append_line(pending.line(self.turn, &self.session));
+        }
+    }
+
+    fn append_line(&mut self, line: String) {
         self.written += line.len() as u64;
         self.pending.extend_from_slice(line.as_bytes());
     }
@@ -186,6 +296,7 @@ impl Transcript {
     /// Hands the turn's lines to the writer and sends what Matara does not have yet, in
     /// the background: the turn goes on at once. Uploads run one at a time, in order.
     pub fn send(&mut self) {
+        self.flush_text();
         let data = std::mem::take(&mut self.pending);
         if !data.is_empty()
             && let Some(w) = &self.writer
@@ -210,7 +321,7 @@ impl Transcript {
     /// Sends the rest and waits for it, for a few seconds at most: the runner is about to exit.
     pub async fn finish(&mut self) {
         self.send();
-        if let Some(h) = self.sending.take()
+        if let Some(h) = &mut self.sending
             && tokio::time::timeout(self.finish_within, h).await.is_err()
         {
             tracing::warn!(
@@ -218,6 +329,7 @@ impl Transcript {
                 "the last part of the transcript was not sent in time"
             );
         }
+        self.sending = None;
     }
 }
 
@@ -482,11 +594,16 @@ fn read_part(path: &Path, from: u64, end: u64) -> std::io::Result<Vec<u8>> {
 
 /// One line of the transcript, with its strings cut to size.
 fn shape(at: &str, turn: u64, session: &str, kind: &str, field: &str, mut value: Value) -> String {
+    limit_strings(&mut value);
+    encode_line(at, turn, session, kind, field, value)
+}
+
+fn limit_strings(value: &mut Value) {
     let tool = matches!(
         value.get("sessionUpdate").and_then(Value::as_str),
         Some("tool_call" | "tool_call_update")
     );
-    if let Value::Object(m) = &mut value {
+    if let Value::Object(m) = value {
         for (k, v) in m.iter_mut() {
             let max = if tool && matches!(k.as_str(), "content" | "rawInput" | "rawOutput") {
                 TOOL_STRING_MAX
@@ -496,26 +613,34 @@ fn shape(at: &str, turn: u64, session: &str, kind: &str, field: &str, mut value:
             cut_strings(v, max);
         }
     } else {
-        cut_strings(&mut value, STRING_MAX);
+        cut_strings(value, STRING_MAX);
     }
+}
+
+fn encode_line(
+    at: &str,
+    turn: u64,
+    session: &str,
+    kind: &str,
+    field: &str,
+    value: Value,
+) -> String {
     let mut line = Map::new();
     line.insert("at".into(), json!(at));
     line.insert("turn".into(), json!(turn));
     line.insert("session".into(), json!(session));
     line.insert("kind".into(), json!(kind));
     line.insert(field.into(), value);
-    let mut s = Value::Object(line.clone()).to_string();
+    let mut line = Value::Object(line);
+    let mut s = line.to_string();
     if s.len() > LINE_MAX {
         let update = line
             .get(field)
             .and_then(|v| v.get("sessionUpdate"))
             .cloned()
             .unwrap_or(Value::Null);
-        line.insert(
-            field.into(),
-            json!({"sessionUpdate": update, "cut": format!("[matarunner cut this {kind} of {} bytes]", s.len())}),
-        );
-        s = Value::Object(line).to_string();
+        line[field] = json!({"sessionUpdate": update, "cut": format!("[matarunner cut this {kind} of {} bytes]", s.len())});
+        s = line.to_string();
     }
     s.push('\n');
     s
@@ -532,16 +657,18 @@ fn cut_strings(v: &mut Value, max: usize) {
 
 /// `s` cut to at most `max` bytes at a character boundary, with a marker of what was cut.
 pub fn cut(s: &mut String, max: usize) {
-    if s.len() <= max {
-        return;
-    }
-    let mut i = max;
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
     let total = s.len();
-    s.truncate(i);
-    s.push_str(&format!("…[matarunner cut {} of {total} bytes]", total - i));
+    s.truncate(s.floor_char_boundary(max));
+    mark_cut(s, total);
+}
+
+fn mark_cut(s: &mut String, total: usize) {
+    if s.len() < total {
+        s.push_str(&format!(
+            "…[matarunner cut {} of {total} bytes]",
+            total - s.len()
+        ));
+    }
 }
 
 fn now_rfc3339() -> String {
@@ -744,6 +871,153 @@ mod tests {
         )
     }
 
+    fn chunk(kind: &str, id: Option<&str>, text: &str) -> Value {
+        let mut update = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        if let Some(id) = id {
+            update["messageId"] = json!(id);
+        }
+        update
+    }
+
+    const MESSAGE: &str = "agent_message_chunk";
+    const THOUGHT: &str = "agent_thought_chunk";
+
+    async fn record(write: impl FnOnce(&mut Transcript)) -> Vec<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let server = serve(&[], false);
+        let mut t = open(&path, &server);
+        t.set_session("session");
+        t.set_turn(1);
+        write(&mut t);
+        t.finish().await;
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn merges_consecutive_message_text_with_its_id_before_turn_end() {
+        let lines = record(|t| {
+            t.update(&chunk(MESSAGE, Some("m1"), "hello "));
+            t.update(&chunk(MESSAGE, Some("m1"), "world"));
+            t.turn_end(json!({"stop_reason": "end_turn"}));
+        })
+        .await;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["kind"], "update");
+        assert_eq!(
+            lines[0]["update"],
+            chunk(MESSAGE, Some("m1"), "hello world")
+        );
+        assert_eq!(lines[1]["kind"], "turn_end");
+    }
+
+    #[tokio::test]
+    async fn a_tool_interrupts_text_and_keeps_the_original_order() {
+        let tool = json!({"sessionUpdate": "tool_call", "toolCallId": "tool", "title": "Read"});
+        let lines = record(|t| {
+            t.update(&chunk(MESSAGE, None, "before "));
+            t.update(&chunk(MESSAGE, None, "tool"));
+            t.update(&tool);
+            t.update(&chunk(MESSAGE, None, "after "));
+            t.update(&chunk(MESSAGE, None, "tool"));
+        })
+        .await;
+        let updates: Vec<_> = lines.iter().map(|line| &line["update"]).collect();
+        assert_eq!(
+            updates,
+            [
+                &chunk(MESSAGE, None, "before tool"),
+                &tool,
+                &chunk(MESSAGE, None, "after tool")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn merges_thoughts_but_never_across_ids_types_or_non_text() {
+        let image = json!({"sessionUpdate": MESSAGE, "messageId": "m2", "content": {"type": "image", "data": "YQ==", "mimeType": "image/png"}});
+        let lines = record(|t| {
+            t.update(&chunk(THOUGHT, Some("m1"), "let me "));
+            t.update(&chunk(THOUGHT, Some("m1"), "think"));
+            t.update(&chunk(MESSAGE, Some("m1"), "first"));
+            t.update(&chunk(MESSAGE, Some("m2"), "second"));
+            t.update(&image);
+            t.update(&chunk(MESSAGE, Some("m2"), "third"));
+        })
+        .await;
+        let updates: Vec<_> = lines.iter().map(|line| &line["update"]).collect();
+        assert_eq!(
+            updates,
+            [
+                &chunk(THOUGHT, Some("m1"), "let me think"),
+                &chunk(MESSAGE, Some("m1"), "first"),
+                &chunk(MESSAGE, Some("m2"), "second"),
+                &image,
+                &chunk(MESSAGE, Some("m2"), "third")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_and_session_changes_flush_text_under_its_original_envelope() {
+        let lines = record(|t| {
+            t.update(&chunk(MESSAGE, None, "first"));
+            t.set_turn(2);
+            t.update(&chunk(MESSAGE, None, "second"));
+            t.set_session("other");
+            t.update(&chunk(MESSAGE, None, "third"));
+        })
+        .await;
+        let records: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                (
+                    &line["session"],
+                    &line["turn"],
+                    &line["update"]["content"]["text"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            records,
+            [
+                (&json!("session"), &json!(1), &json!("first")),
+                (&json!("session"), &json!(2), &json!("second")),
+                (&json!("other"), &json!(2), &json!("third"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_apply_to_the_accumulated_message_including_json_escaping() {
+        let prefix = "x".repeat(STRING_MAX - 1);
+        let escapes = "\0".repeat(STRING_MAX / 4);
+        let lines = record(|t| {
+            t.update(&chunk(MESSAGE, Some("small"), &prefix));
+            t.update(&chunk(MESSAGE, Some("small"), "é!"));
+            t.update(&chunk(MESSAGE, Some("small"), "a"));
+            t.update(&chunk(MESSAGE, Some("escaped"), &escapes));
+            t.update(&chunk(MESSAGE, Some("escaped"), &escapes));
+        })
+        .await;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0]["update"]["content"]["text"],
+            format!("{prefix}…[matarunner cut 4 of {} bytes]", STRING_MAX + 3)
+        );
+        assert_eq!(lines[1]["update"]["sessionUpdate"], MESSAGE);
+        assert!(
+            lines[1]["update"]["cut"]
+                .as_str()
+                .unwrap()
+                .starts_with("[matarunner cut this update of ")
+        );
+    }
+
     fn query(s: &Server, i: usize) -> (String, u64) {
         let seen = s.seen.lock().unwrap();
         (
@@ -753,7 +1027,7 @@ mod tests {
     }
 
     fn turn_of(t: &mut Transcript, turn: u64, text: &str) -> u64 {
-        t.turn = turn;
+        t.set_turn(turn);
         t.update(&json!({"sessionUpdate": "agent_message_chunk", "text": text}));
         t.turn_end(json!({"stop_reason": "end_turn"}));
         t.send();
@@ -878,7 +1152,7 @@ mod tests {
         let path = d.join("i.jsonl");
         let server = serve(&[422, 200, 200], false);
         let mut t = open(&path, &server);
-        t.turn = 1;
+        t.set_turn(1);
         for _ in 0..16 {
             t.update(&json!({"sessionUpdate": "x", "text": "y".repeat(200 * 1024)}));
         }

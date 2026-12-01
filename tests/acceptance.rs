@@ -861,6 +861,30 @@ async fn exits_non_zero_after_a_failed_turn_though_the_remote_agent_stays_up() {
 }
 
 #[tokio::test]
+async fn keeps_partial_text_in_order_when_the_harness_fails_mid_message() {
+    let (fake, floor_url) = start("answer: done").await;
+    let mut options = Options::new(SECRET);
+    options.fail_turns = vec!["after output: API Error: Request rejected (429)".into()];
+    let (_record, remote_url) = driver(options).await;
+    let child = spawn_runner_with(
+        &floor_url,
+        &remote_url,
+        SECRET,
+        &[("MATARUNNER_LIMIT_RETRIES", "0")],
+    );
+    let out = exit(child, Duration::from_secs(30)).await;
+    assert!(!out.status.success(), "{}", log(&out));
+
+    let lines = fake.transcript();
+    assert_eq!(lines[0]["kind"], "prompt");
+    assert_eq!(lines[1]["kind"], "update");
+    assert_eq!(lines[1]["update"]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(lines[1]["update"]["content"]["text"], "Working on it.");
+    assert_eq!(lines[2]["kind"], "turn_end");
+    assert!(lines[2]["end"]["error"].as_str().unwrap().contains("429"));
+}
+
+#[tokio::test]
 async fn exits_after_a_normal_end_though_the_remote_agent_holds_the_connection() {
     let (fake, floor_url) = start(DELEGATE).await;
     fake.floor.lock().unwrap().accept_on_return = true;
