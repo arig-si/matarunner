@@ -129,6 +129,7 @@ pub struct Agent {
     pub floor_id: String,
     pub floor_name: String,
     pub revision_id: String,
+    pub revision_number: u64,
     pub title: String,
     pub request: String,
     /// The attempt the item is on.
@@ -997,7 +998,7 @@ mod tests {
     #[test]
     fn reads_the_handoff_fields() {
         let a: Agent = serde_json::from_value(serde_json::json!({
-            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
+            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
             "handoff_rounds": 2, "push_back_round": 1, "commitment": null, "extra": true,
             "station": {"id": "s", "name": "n", "setup": null}
         }))
@@ -1017,7 +1018,7 @@ mod tests {
     #[test]
     fn reads_the_attachments() {
         let a: Agent = serde_json::from_value(serde_json::json!({
-            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "title": "t", "request": "r", "state": "in_work", "pending": 0,
+            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": "in_work", "pending": 0,
             "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://matara.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
             "station": {"id": "s", "name": "n", "setup": null}
         }))
@@ -1033,7 +1034,7 @@ mod tests {
     fn is_done_only_once_accepted_or_cancelled() {
         let at = |state: &str| -> Agent {
             serde_json::from_value(serde_json::json!({
-                "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "title": "t", "request": "r", "state": state, "pending": 0,
+                "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
                 "station": {"id": "s", "name": "n", "setup": null, "title": null, "job": null, "prompt": null}
             }))
             .unwrap()

@@ -226,11 +226,13 @@ async fn work_on(
     })?;
     let mcp_servers = matara.mcp_servers(&assignment.station)?;
     let run = matara.run().to_string();
+    let revision_number = assignment.revision_number.to_string();
     let env = [
         ("MATARA_URL", config.matara_url.as_str()),
         ("MATARA_FLOOR_NAME", assignment.floor_name.as_str()),
         ("MATARA_FLOOR_ID", assignment.floor_id.as_str()),
         ("MATARA_REVISION_ID", assignment.revision_id.as_str()),
+        ("MATARA_REVISION", revision_number.as_str()),
         ("MATARA_STATION_NAME", assignment.station.name.as_str()),
         ("MATARA_STATION_ID", assignment.station.id.as_str()),
         ("MATARA_WORK_ORDER_ID", assignment.order_id.as_str()),
