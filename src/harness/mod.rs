@@ -5,13 +5,15 @@ mod claude_code;
 pub mod codex;
 mod remote_acp;
 
+use std::path::Path;
+
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo, Error, ErrorCode};
 use agent_client_protocol_http::HttpClient;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    config::{Config, RUNNER_TOKEN, Secret},
+    config::{Config, Secret},
     matara::{McpServers, Profile},
     skills::Installed,
     spend::Spend,
@@ -36,6 +38,7 @@ pub enum SystemPromptRoute {
 pub struct Harness {
     pub name: &'static str,
     pub transport: Transport,
+    pub launch_config: Option<codex::LaunchConfig>,
     pub authenticate: Option<&'static str>,
     pub session_options: Vec<(&'static str, &'static str)>,
     /// Suffix of the model's key in the price table, when the session runs a dearer variant of it.
@@ -49,12 +52,24 @@ pub struct Harness {
     pub spend: Spend,
 }
 
+pub fn setup_home(profile: &Profile) -> Result<Option<&str>, String> {
+    match profile.harness.as_str() {
+        claude_code::NAME | claude_code::MATARA_NAME => {
+            claude_code::Settings::read(&profile.harness_settings)?;
+            Ok(profile.harness_settings["settings_json"]["env"]["HOME"].as_str())
+        }
+        codex::NAME => Ok(None),
+        _ => Err("Station setup requires a local harness.".to_owned()),
+    }
+}
+
 pub fn for_profile(
     profile: &Profile,
     config: &Config,
     skills: &Installed,
     work_item_id: &str,
     mcp_servers: &McpServers,
+    assignment_env: &[(&str, &str)],
 ) -> Result<Harness, String> {
     let settings = &profile.harness_settings;
     let mut harness = match profile.harness.as_str() {
@@ -64,6 +79,7 @@ pub fn for_profile(
             settings,
             &config.home,
             &skills.dir,
+            assignment_env,
         ),
         codex::NAME => {
             let settings = codex::Settings::parse(settings, mcp_servers)?;
@@ -74,6 +90,7 @@ pub fn for_profile(
                 &config.home.join("codex").join(work_item_id),
                 &skills.dir,
                 mcp_servers,
+                assignment_env,
             )
         }
         remote_acp::NAME => {
@@ -88,7 +105,8 @@ pub fn for_profile(
         )),
     }?;
     if let Transport::Spawn(process) = &mut harness.transport {
-        *process = git_environment(process.clone(), config);
+        *process = git_environment(in_workdir(process, &config.workdir)?, config)
+            .envs(assignment_env.iter().copied());
     }
     Ok(harness)
 }
@@ -102,6 +120,26 @@ pub fn session_missing(harness: &str, error: &Error, id: &str) -> bool {
             == Some(id);
     }
     harness == codex::NAME && codex::session_missing(error, id)
+}
+
+fn in_workdir(process: &AcpAgentConfig, workdir: &Path) -> Result<AcpAgentConfig, String> {
+    let command = process.command();
+    // Keep an explicitly relative executable relative to the runner's original cwd.
+    let command =
+        if command.is_relative() && command.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+            std::env::current_dir()
+                .map_err(|e| format!("cannot resolve the harness command: {e}"))?
+                .join(command)
+        } else {
+            command.to_owned()
+        };
+    // The ACP SDK manages process teardown but has no cwd option.
+    Ok(AcpAgentConfig::new("/bin/sh")
+        .args(["-c", "cd -- \"$1\" && shift && exec \"$@\"", "matarunner"])
+        .arg(workdir.to_string_lossy())
+        .arg(command.to_string_lossy())
+        .args(process.arguments())
+        .envs(process.environment()))
 }
 
 fn git_environment(process: AcpAgentConfig, config: &Config) -> AcpAgentConfig {
@@ -124,9 +162,7 @@ fn git_environment(process: AcpAgentConfig, config: &Config) -> AcpAgentConfig {
         parameters.push('=');
         parameters.push_str(&quote(&value));
     }
-    process
-        .env("GIT_CONFIG_PARAMETERS", parameters)
-        .env(RUNNER_TOKEN, config.runner_token.expose())
+    process.env("GIT_CONFIG_PARAMETERS", parameters)
 }
 
 /// The `harness_settings` of a harness that takes none.

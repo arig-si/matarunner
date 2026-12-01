@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
+    config::Secret,
     matara::{ApprovalOwner, Matara, ReportError},
     transcript,
 };
@@ -47,6 +48,7 @@ pub enum Status {
     GaveUp {
         reason: String,
         turn: Option<u64>,
+        setup_output: Option<Secret>,
     },
 }
 
@@ -119,7 +121,11 @@ impl Status {
                 put("retries", json!(retries));
                 put("turn", json!(turn));
             }
-            Status::GaveUp { reason, turn } => {
+            Status::GaveUp {
+                reason,
+                turn,
+                setup_output,
+            } => {
                 let r = clip(reason);
                 put(
                     "reason",
@@ -129,6 +135,9 @@ impl Status {
                         r
                     }),
                 );
+                if let Some(output) = setup_output {
+                    put("setup_output", json!(output.expose()));
+                }
                 if let Some(t) = turn.filter(|t| *t > 0) {
                     put("turn", json!(t));
                 }
@@ -265,6 +274,14 @@ impl Reporter {
 
     /// Reports that the runner gave up, unless it already did.
     pub fn give_up(&self, reason: &str, turn: Option<u64>) {
+        self.report_give_up(reason, turn, None);
+    }
+
+    pub fn setup_failed(&self, reason: &str, output: String) {
+        self.report_give_up(reason, None, Some(Secret(output)));
+    }
+
+    fn report_give_up(&self, reason: &str, turn: Option<u64>, setup_output: Option<Secret>) {
         if matches!(self.want.borrow().status, Some(Status::GaveUp { .. })) {
             return;
         }
@@ -275,6 +292,7 @@ impl Reporter {
         self.report(Status::GaveUp {
             reason: reason.to_owned(),
             turn,
+            setup_output,
         });
     }
 
@@ -396,7 +414,8 @@ mod tests {
         assert_eq!(
             Status::GaveUp {
                 reason: String::new(),
-                turn: Some(0)
+                turn: Some(0),
+                setup_output: None,
             }
             .body(0),
             json!({"status": "gave_up", "reason": "gave up", "run": 0}),
@@ -405,6 +424,7 @@ mod tests {
         let long = Status::GaveUp {
             reason: "x".repeat(3000),
             turn: None,
+            setup_output: None,
         }
         .body(0);
         assert_eq!(long["reason"].as_str().unwrap().chars().count(), REASON_MAX);

@@ -144,7 +144,16 @@ fn driver(options: Options, record: Record) -> Arc<Driver> {
 pub async fn serve_stdio(options: Options, record: Record) -> Result<(), String> {
     use agent_client_protocol::ConnectTo;
     record.push(json!({"event": "environment", "vars": {
-        "MATARUNNER_RUNNER_TOKEN": std::env::var("MATARUNNER_RUNNER_TOKEN").ok().map(|_| "set"),
+        "MATARA_TOKEN": std::env::var("MATARA_TOKEN").ok().filter(|v| !v.is_empty()).map(|_| "set"),
+        "MATARA_URL": std::env::var("MATARA_URL").ok(),
+        "MATARA_FLOOR_NAME": std::env::var("MATARA_FLOOR_NAME").ok(),
+        "MATARA_FLOOR_ID": std::env::var("MATARA_FLOOR_ID").ok(),
+        "MATARA_REVISION_ID": std::env::var("MATARA_REVISION_ID").ok(),
+        "MATARA_STATION_NAME": std::env::var("MATARA_STATION_NAME").ok(),
+        "MATARA_STATION_ID": std::env::var("MATARA_STATION_ID").ok(),
+        "MATARA_WORK_ORDER_ID": std::env::var("MATARA_WORK_ORDER_ID").ok(),
+        "MATARA_WORK_ITEM_ID": std::env::var("MATARA_WORK_ITEM_ID").ok(),
+        "MATARA_RUN": std::env::var("MATARA_RUN").ok(),
         "CLAUDE_CONFIG_DIR": std::env::var("CLAUDE_CONFIG_DIR").ok(),
         "ANTHROPIC_BASE_URL": std::env::var("ANTHROPIC_BASE_URL").ok(),
         "ANTHROPIC_AUTH_TOKEN": std::env::var("ANTHROPIC_AUTH_TOKEN").ok().map(|_| "set"),
@@ -314,7 +323,7 @@ impl Driver {
                     tools = Some(a.server_id.clone());
                 }
                 McpServer::Http(h) => {
-                    let bearer = std::env::var("MATARUNNER_RUNNER_TOKEN")
+                    let bearer = std::env::var("MATARA_TOKEN")
                         .ok()
                         .map(|token| format!("Bearer {token}"));
                     let headers = h.headers.iter().map(|header| {

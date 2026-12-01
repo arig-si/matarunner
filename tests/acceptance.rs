@@ -972,7 +972,7 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
     let mut options = Options::new(SECRET);
     options.turn_delay = Duration::from_millis(3500);
     let (_record, remote_url) = driver(options).await;
-    let child = spawn_runner_with(&floor_url, &remote_url, SECRET, &[("MATARUNNER_RUN", "3")]);
+    let child = spawn_runner_with(&floor_url, &remote_url, SECRET, &[("MATARA_RUN", "3")]);
     let out = exit(child, Duration::from_secs(20)).await;
     let log = log(&out);
     assert!(out.status.success(), "{log}");
@@ -1171,7 +1171,7 @@ async fn sends_run_zero_as_it_is() {
     fake.floor.lock().unwrap().accept_on_return = true;
     let (_, remote_url) = driver(Options::new(SECRET)).await;
     fake.floor.lock().unwrap().run = None;
-    let child = spawn_runner_with(&url, &remote_url, SECRET, &[("MATARUNNER_RUN", "0")]);
+    let child = spawn_runner_with(&url, &remote_url, SECRET, &[("MATARA_RUN", "0")]);
     let out = exit(child, Duration::from_secs(20)).await;
     let log = log(&out);
     assert!(out.status.success(), "{log}");

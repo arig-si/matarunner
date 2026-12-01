@@ -26,7 +26,7 @@ use crate::matara::segment;
 pub enum Phase {
     Preparing,
     Waiting,
-    /// An actor reading its Work Item after a wake.
+    /// Preparing the assigned Work Item after launch or a wake.
     Handshaking,
     Working,
 }
@@ -242,7 +242,7 @@ async fn work_item(State(s): State<Shared>, body: axum::body::Bytes) -> Response
     }
     (
         StatusCode::ACCEPTED,
-        Json(json!({"phase": Phase::Working.name()})),
+        Json(json!({"phase": Phase::Handshaking.name()})),
     )
         .into_response()
 }

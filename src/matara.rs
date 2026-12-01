@@ -72,6 +72,9 @@ pub struct Station {
     pub prompt: Option<String>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
+    // The setup script is launch input; Secret redacts it from Debug.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub setup: Option<Secret>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -122,6 +125,10 @@ pub struct Attachment {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Agent {
     pub work_item_id: String,
+    pub order_id: String,
+    pub floor_id: String,
+    pub floor_name: String,
+    pub revision_id: String,
     pub title: String,
     pub request: String,
     /// The attempt the item is on.
@@ -257,7 +264,12 @@ async fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, St
     if status.is_success() {
         return Ok(r);
     }
-    let detail = r
+    let detail = error_detail(r).await;
+    Err(format!("Matara could not {what}: {status} {detail}"))
+}
+
+async fn error_detail(response: reqwest::Response) -> String {
+    response
         .json::<serde_json::Value>()
         .await
         .ok()
@@ -269,8 +281,7 @@ async fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, St
                     .map_or_else(|| errors.to_string(), str::to_owned),
             )
         })
-        .unwrap_or_default();
-    Err(format!("Matara could not {what}: {status} {detail}"))
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -512,6 +523,7 @@ impl Matara {
                 .timeout(Duration::from_secs(40))
                 .json(body),
             "record the Session",
+            body.get("setup_output").is_none(),
         )
         .await
     }
@@ -624,6 +636,7 @@ impl Matara {
                 .timeout(within)
                 .json(&serde_json::json!({"run": run})),
             "record the heartbeat",
+            true,
         )
         .await
     }
@@ -670,6 +683,7 @@ impl Matara {
                 .timeout(Duration::from_secs(30))
                 .json(&body),
             "keep the transcript",
+            true,
         )
         .await
     }
@@ -844,19 +858,29 @@ async fn approval_data<T: serde::de::DeserializeOwned>(
         })
 }
 
-async fn report(request: reqwest::RequestBuilder, what: &str) -> Result<(), ReportError> {
+async fn report(
+    request: reqwest::RequestBuilder,
+    what: &str,
+    include_error_detail: bool,
+) -> Result<(), ReportError> {
     let response = request
         .send()
         .await
         .map_err(|e| ReportError::Retry(unreachable(e)))?;
     let status = response.status();
-    let response = check(response, what)
-        .await
-        .map_err(|e| match status.as_u16() {
-            401 => ReportError::Unauthorized(e),
-            408 | 429 | 500..=599 => ReportError::Retry(e),
-            _ => ReportError::Refused(e),
-        })?;
+    // Setup output is private. A server error may echo the field it rejected.
+    if !status.is_success() {
+        let mut error = format!("Matara could not {what}: {status}");
+        if include_error_detail {
+            error.push(' ');
+            error.push_str(&error_detail(response).await);
+        }
+        return Err(match status.as_u16() {
+            401 => ReportError::Unauthorized(error),
+            408 | 429 | 500..=599 => ReportError::Retry(error),
+            _ => ReportError::Refused(error),
+        });
+    }
     response
         .json::<Envelope<serde_json::Value>>()
         .await
@@ -973,9 +997,9 @@ mod tests {
     #[test]
     fn reads_the_handoff_fields() {
         let a: Agent = serde_json::from_value(serde_json::json!({
-            "work_item_id": "w", "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
+            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
             "handoff_rounds": 2, "push_back_round": 1, "commitment": null, "extra": true,
-            "station": {"id": "s", "name": "n"}
+            "station": {"id": "s", "name": "n", "setup": null}
         }))
         .unwrap();
         assert_eq!(a.acceptance.as_deref(), Some("a"));
@@ -993,9 +1017,9 @@ mod tests {
     #[test]
     fn reads_the_attachments() {
         let a: Agent = serde_json::from_value(serde_json::json!({
-            "work_item_id": "w", "title": "t", "request": "r", "state": "in_work", "pending": 0,
+            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "title": "t", "request": "r", "state": "in_work", "pending": 0,
             "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://matara.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
-            "station": {"id": "s", "name": "n"}
+            "station": {"id": "s", "name": "n", "setup": null}
         }))
         .unwrap();
         assert_eq!(a.attachments.len(), 2);
@@ -1009,8 +1033,8 @@ mod tests {
     fn is_done_only_once_accepted_or_cancelled() {
         let at = |state: &str| -> Agent {
             serde_json::from_value(serde_json::json!({
-                "work_item_id": "w", "title": "t", "request": "r", "state": state, "pending": 0,
-                "station": {"id": "s", "name": "n", "title": null, "job": null, "prompt": null}
+                "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "title": "t", "request": "r", "state": state, "pending": 0,
+                "station": {"id": "s", "name": "n", "setup": null, "title": null, "job": null, "prompt": null}
             }))
             .unwrap()
         };

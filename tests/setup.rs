@@ -85,7 +85,7 @@ async fn installs_the_skills_reports_ready_and_works_the_item_it_is_given() {
         &remote_url,
         SECRET,
         &[("MATARUNNER_LISTEN", &listen), ("MATARUNNER_HOME", &home_s)],
-        &["MATARUNNER_WORK_ITEM_ID", "MATARUNNER_RUN"],
+        &["MATARA_WORK_ITEM_ID", "MATARA_RUN"],
     );
 
     let mut seen = Vec::new();
@@ -175,7 +175,7 @@ async fn refused(archive: Vec<u8>, sha256: Option<&str>, says: &str) {
         &remote_url,
         SECRET,
         &[("MATARUNNER_LISTEN", &listen), ("MATARUNNER_HOME", &home_s)],
-        &["MATARUNNER_WORK_ITEM_ID"],
+        &["MATARA_WORK_ITEM_ID"],
     );
     let mut statuses = Vec::new();
     let status = tokio::time::timeout(Duration::from_secs(30), async {
@@ -422,7 +422,7 @@ async fn gives_codex_declared_mcp_servers_in_its_item_config() {
     assert!(out.status.success(), "{}", log(&out));
     assert_eq!(recorded(&record, "session")[0]["mcp_servers"], json!([]));
     assert_eq!(
-        recorded(&record, "environment")[0]["vars"]["MATARUNNER_RUNNER_TOKEN"],
+        recorded(&record, "environment")[0]["vars"]["MATARA_TOKEN"],
         "set"
     );
 
@@ -437,8 +437,7 @@ async fn gives_codex_declared_mcp_servers_in_its_item_config() {
         let header = format!("[mcp_servers.\"{name}\"]\n");
         let (_, entries) = config.split_once(&header).expect("missing MCP server");
         let entries = entries.split("\n[").next().unwrap();
-        let mut expected =
-            format!("bearer_token_env_var = \"MATARUNNER_RUNNER_TOKEN\"\nurl = \"{url}\"");
+        let mut expected = format!("bearer_token_env_var = \"MATARA_TOKEN\"\nurl = \"{url}\"");
         if let Some(mode) = mode {
             expected.push_str(&format!("\ndefault_tools_approval_mode = \"{mode}\""));
         }
@@ -678,4 +677,460 @@ async fn stops_at_once_when_cancelled_during_preparation() {
     assert!(fake.calls().is_empty());
     assert!(fake.sessions().is_empty());
     assert!(fake.usage().is_empty());
+}
+
+#[tokio::test]
+async fn station_setup_runs_before_each_local_harness_with_the_assignment_environment() {
+    let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
+    for (harness, command_var) in [
+        ("claude-code", "MATARUNNER_CLAUDE_CODE_COMMAND"),
+        ("codex", "MATARUNNER_CODEX_COMMAND"),
+    ] {
+        let home = home();
+        let record = home.join("driver.jsonl");
+        let workdir = home.join("work");
+        std::fs::create_dir(&workdir).unwrap();
+        let launcher = home.join("launch");
+        std::fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+test "$PWD" = "$SETUP_TEST_WORKDIR"
+test "$(cat setup-runs)" = ran
+test "$(cat "$HOME/setup-file")" = extension-ready
+test "$(curl -fsS -H "Authorization: Bearer $MATARA_TOKEN" \
+  "$MATARA_URL/work_items/$MATARA_WORK_ITEM_ID/extensions/com.example.fixture/session")" = extension-ready
+test -z "${SETUP_ONLY:-}"
+test -z "${MATARA_ENV_FILE+x}"
+test ! -e "$(cat export-path)"
+test "$STATION_KEY" = '  export-private-marker=a=b  '
+/bin/sh -eu -c 'test "$STATION_KEY" = "  export-private-marker=a=b  " && test "${STATION_EMPTY+x}:$STATION_EMPTY" = x:'
+test "$AMBIENT_SECRET" = ambient-private-marker
+if test "$SETUP_TEST_HARNESS" = codex; then
+    test "$(stat -Lc %a "$CODEX_HOME/config.toml")" = 600
+fi
+test "$ORDINARY_AMBIENT" = present
+exec "$SETUP_TEST_DRIVER"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut a = agent_json("answer: done");
+        a["profile"] = json!({"name": harness, "harness": harness, "model": "model-x"});
+        let profile_home = home.join("profile-home");
+        if harness == "claude-code" {
+            std::fs::create_dir(&profile_home).unwrap();
+            a["profile"]["harness_settings"] = json!({"settings_json": {
+                "env": {"MATARA_FLOOR_ID": "profile-floor", "HOME": profile_home, "UNRELATED": "preserved", "STATION_KEY": "profile-collision"}
+            }});
+        }
+        a["station"]["setup"] = json!(
+            r#"set -eu
+test -n "$MATARA_TOKEN"
+printf 'ran\n' >> setup-runs
+curl -fsS -H "Authorization: Bearer $MATARA_TOKEN" \
+  "$MATARA_URL/work_items/$MATARA_WORK_ITEM_ID/extensions/com.example.fixture/session" > "$HOME/setup-file"
+printf '%s\n' "$MATARA_URL" "$MATARA_FLOOR_NAME" "$MATARA_FLOOR_ID" "$MATARA_REVISION_ID" "$MATARA_STATION_NAME" "$MATARA_STATION_ID" "$MATARA_WORK_ORDER_ID" "$MATARA_WORK_ITEM_ID" "$MATARA_RUN" > setup-context
+export SETUP_ONLY=hidden
+test -f "$MATARA_ENV_FILE"
+test "$(stat -c %a "$MATARA_ENV_FILE")" = 600
+test ! -s "$MATARA_ENV_FILE"
+printf '%s' "$MATARA_ENV_FILE" > export-path
+printf '%s\n' 'STATION_KEY=old' 'STATION_EMPTY=' 'STATION_KEY=  export-private-marker=a=b  ' >> "$MATARA_ENV_FILE"
+printf 'success-output-marker\n'
+"#
+        );
+        let (fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
+        let listen = free_port();
+        let dynamic = harness == "codex";
+        let run = if dynamic { 2 } else { 1 };
+        fake.floor.lock().unwrap().run = Some(run);
+        let without: &[&str] = if dynamic {
+            &["MATARA_WORK_ITEM_ID", "MATARA_RUN"]
+        } else {
+            &[]
+        };
+        let child = spawn(
+            &floor_url,
+            "http://unused.invalid",
+            SECRET,
+            &[
+                ("MATARUNNER_HOME", home.to_str().unwrap()),
+                ("MATARUNNER_LISTEN", &listen),
+                ("HOME", home.to_str().unwrap()),
+                ("MATARUNNER_WORKDIR", workdir.to_str().unwrap()),
+                (command_var, launcher.to_str().unwrap()),
+                ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.invalid"),
+                ("MATARUNNER_MODEL_PROXY_KEY", "fixture-key"),
+                ("TEST_DRIVER_RECORD", record.to_str().unwrap()),
+                ("TEST_DRIVER_STDIO", "1"),
+                ("SETUP_TEST_DRIVER", bin.to_str().unwrap()),
+                ("SETUP_TEST_WORKDIR", workdir.to_str().unwrap()),
+                ("SETUP_TEST_HARNESS", harness),
+                ("MATARA_FLOOR_ID", "wrong-floor"),
+                ("AMBIENT_SECRET", "ambient-private-marker"),
+                ("ORDINARY_AMBIENT", "present"),
+                ("STATION_KEY", "ambient-collision"),
+            ],
+            without,
+        );
+        if dynamic {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(readyz(&listen).await, Some((200, _))) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let response = reqwest::Client::new()
+                .post(format!("http://{listen}/work_item"))
+                .json(&json!({"id": ITEM, "run": run}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 202);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["phase"],
+                "handshaking"
+            );
+        }
+        until(
+            "the local harness to see setup's files and complete a turn",
+            || !recorded(&record, "turn_end").is_empty(),
+        )
+        .await;
+        until("the first park", || !fake.parked().is_empty()).await;
+        fake.leave_unread("fixture warm wake");
+        fake.set_state("in_work");
+        until("the warm wake's turn", || {
+            recorded(&record, "turn_end").len() >= 2
+        })
+        .await;
+        fake.accept();
+        let out = exit(child, Duration::from_secs(30)).await;
+        assert!(out.status.success(), "{}", log(&out));
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("setup-runs")).unwrap(),
+            "ran\n"
+        );
+        let env = &recorded(&record, "environment")[0]["vars"];
+        let run = run.to_string();
+        let expected = [
+            ("MATARA_URL", floor_url.as_str()),
+            ("MATARA_FLOOR_NAME", "Floor One"),
+            ("MATARA_FLOOR_ID", "floor-1"),
+            ("MATARA_REVISION_ID", "rev-1"),
+            ("MATARA_STATION_NAME", "alpha"),
+            ("MATARA_STATION_ID", STATION),
+            ("MATARA_WORK_ORDER_ID", "order-1"),
+            ("MATARA_WORK_ITEM_ID", ITEM),
+            ("MATARA_RUN", &run),
+        ];
+        for (key, value) in expected {
+            assert_eq!(env[key], value, "{harness} {key}");
+        }
+        assert_eq!(env["MATARA_TOKEN"], "set");
+        if harness == "claude-code" {
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(home.join("claude/settings.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                config["env"],
+                json!({"HOME": profile_home, "UNRELATED": "preserved"})
+            );
+            assert!(profile_home.join("setup-file").exists());
+            assert!(!config.to_string().contains("export-private-marker"));
+        } else {
+            let config =
+                std::fs::read_to_string(home.join("codex").join(ITEM).join("config.toml")).unwrap();
+            assert!(config.contains("ignore_default_excludes = false"));
+            assert!(config.contains("exclude = [\"MODEL_PROXY_KEY\"]"));
+            assert!(!config.contains("[shell_environment_policy.set]"));
+            assert!(!config.contains("export-private-marker"));
+            assert!(!config.contains(TOKEN));
+        }
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("setup-context")).unwrap(),
+            expected.map(|(_, value)| value).join("\n") + "\n"
+        );
+        let mut visible = log(&out);
+        visible += &std::fs::read_to_string(&record).unwrap();
+        visible += &json!(fake.transcript()).to_string();
+        assert!(!visible.contains("setup-context"));
+        assert!(!visible.contains("success-output-marker"));
+        assert!(!visible.contains("export-private-marker"));
+    }
+}
+
+#[tokio::test]
+async fn failed_station_setup_reports_only_its_bounded_tail_before_harness_or_transcript() {
+    let home = home();
+    let launcher = home.join("launch");
+    std::fs::write(&launcher, "#!/bin/sh\ntouch harness-started\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a = agent_json("answer: done");
+    a["profile"] = json!({"name": "codex", "harness": "codex", "model": "model-x"});
+    a["station"]["setup"] = json!(
+        "# private-script-marker\nyes 🦀 | head -n 10000\nprintf 'stdout-tail\\n'\nprintf 'stderr-tail\\000\\377\\n' >&2\nexit 7\n"
+    );
+    let (fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
+    {
+        let mut floor = fake.floor.lock().unwrap();
+        floor.run = Some(3);
+        floor.session_down = true;
+    }
+    let child = spawn(
+        &floor_url,
+        "http://unused.invalid",
+        SECRET,
+        &[
+            ("MATARUNNER_HOME", home.to_str().unwrap()),
+            ("MATARUNNER_CODEX_COMMAND", launcher.to_str().unwrap()),
+            ("MATARUNNER_WORKDIR", home.to_str().unwrap()),
+            ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.invalid"),
+            ("MATARUNNER_MODEL_PROXY_KEY", "fixture-key"),
+            ("MATARA_RUN", "3"),
+        ],
+        &[],
+    );
+    until("the first report attempt", || {
+        !fake.refused_sessions().is_empty()
+    })
+    .await;
+    fake.floor.lock().unwrap().session_down = false;
+    let out = exit(child, Duration::from_secs(30)).await;
+    let log = log(&out);
+    assert!(!out.status.success());
+    let sessions = fake.sessions();
+    assert_eq!(sessions.len(), 1);
+    let report = &sessions[0];
+    assert_eq!(&fake.refused_sessions()[0].1, report);
+    assert_eq!(report["status"], "gave_up");
+    assert_eq!(report["run"], 3);
+    assert_eq!(report["reason"], "Station setup failed (exit status 7).");
+    let tail = report["setup_output"].as_str().unwrap();
+    assert_eq!(tail.chars().count(), 2000);
+    assert!(tail.ends_with("stdout-tail\nstderr-tail��\n"));
+    assert!(fake.transcript().is_empty());
+    assert!(!home.join("transcripts").exists());
+    assert!(!home.join("harness-started").exists());
+    assert!(log.contains("Station setup failed (exit status 7)."));
+    for marker in ["stdout-tail", "stderr-tail", "private-script-marker"] {
+        assert!(!log.contains(marker));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn final_wake_or_shutdown_reaps_station_setup_without_reporting_failure() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    for end in ["cancelled", "accepted", "shutdown"] {
+        let home = home();
+        let mut a = agent_json("answer: done");
+        a["profile"] = json!({"name": "claude", "harness": "claude-code", "model": "model-x"});
+        a["station"]["setup"] = json!(
+            "printf '%s' \"$MATARA_ENV_FILE\" > export-path\nsleep 600 &\nprintf '%s' \"$!\" > setup-child\nwait\n"
+        );
+        let (fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
+        let listen = free_port();
+        let child = spawn(
+            &floor_url,
+            "http://unused.invalid",
+            SECRET,
+            &[
+                ("MATARUNNER_HOME", home.to_str().unwrap()),
+                ("MATARUNNER_LISTEN", &listen),
+                ("MATARUNNER_WORKDIR", home.to_str().unwrap()),
+                ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.invalid"),
+                ("MATARUNNER_MODEL_PROXY_KEY", "fixture-key"),
+            ],
+            &[],
+        );
+        let pid_file = home.join("setup-child");
+        let mut proc = None;
+        until("setup's subprocess and the wake stream", || {
+            proc = std::fs::read_to_string(&pid_file)
+                .ok()
+                .filter(|pid| !pid.is_empty())
+                .map(|pid| PathBuf::from("/proc").join(pid));
+            proc.as_ref().is_some_and(|p| p.exists()) && fake.wake_open() > 0
+        })
+        .await;
+        assert_eq!(readyz(&listen).await.unwrap().0, 503);
+        assert!(!home.join("transcripts").exists());
+        if end == "cancelled" {
+            until("a second heartbeat during setup", || {
+                fake.heartbeats().len() >= 2
+            })
+            .await;
+        }
+        match end {
+            "accepted" => fake.accept(),
+            "cancelled" => fake.cancel(),
+            _ => {
+                let pid = Pid::from_raw(child.id().unwrap().cast_signed()).unwrap();
+                kill_process(pid, Signal::TERM).unwrap();
+            }
+        }
+        let out = exit(child, Duration::from_secs(10)).await;
+        assert_eq!(out.status.success(), end != "shutdown", "{}", log(&out));
+        assert!(fake.sessions().is_empty());
+        assert!(!home.join("transcripts").exists());
+        assert!(!proc.unwrap().exists(), "setup's subprocess was not reaped");
+        assert!(!Path::new(&std::fs::read_to_string(home.join("export-path")).unwrap()).exists());
+    }
+}
+
+#[tokio::test]
+async fn invalid_or_failed_export_files_hold_without_logging_contents() {
+    for (line, code, reason, trace, tail) in [
+        (
+            "MATARA_TOKEN=private-export-marker",
+            0,
+            "Station setup wrote an invalid environment export file.",
+            "set -x\n",
+            None,
+        ),
+        (
+            "ALLOWED_KEY=private-export-marker",
+            7,
+            "Station setup failed (exit status 7).",
+            "",
+            Some("setup-diagnostic\n"),
+        ),
+    ] {
+        let home = home();
+        let launcher = home.join("launch");
+        std::fs::write(&launcher, "#!/bin/sh\ntouch harness-started\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut a = agent_json("answer: done");
+        a["profile"] = json!({"name": "codex", "harness": "codex", "model": "model-x"});
+        a["station"]["setup"] = json!(format!(
+            "{trace}printf '%s' \"$MATARA_ENV_FILE\" > export-path\nprintf '%s\\n' '{line}' >> \"$MATARA_ENV_FILE\"\nprintf '%s\\n' setup-diagnostic >&2\nexit {code}\n"
+        ));
+        let (fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
+        let child = spawn(
+            &floor_url,
+            "http://unused.invalid",
+            SECRET,
+            &[
+                ("MATARUNNER_HOME", home.to_str().unwrap()),
+                ("MATARUNNER_CODEX_COMMAND", launcher.to_str().unwrap()),
+                ("MATARUNNER_WORKDIR", home.to_str().unwrap()),
+                ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.invalid"),
+                ("MATARUNNER_MODEL_PROXY_KEY", "fixture-key"),
+            ],
+            &[],
+        );
+        let out = exit(child, Duration::from_secs(30)).await;
+        assert!(!out.status.success());
+        assert!(!log(&out).contains("private-export-marker"));
+        assert!(!log(&out).contains("setup-diagnostic"));
+        let sessions = fake.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].to_string().contains("private-export-marker"));
+        assert_eq!(sessions[0]["status"], "gave_up");
+        assert_eq!(sessions[0]["reason"], reason);
+        assert_eq!(
+            sessions[0].get("setup_output").and_then(Value::as_str),
+            tail
+        );
+        assert!(fake.transcript().is_empty());
+        assert!(!home.join("transcripts").exists());
+        assert!(!home.join("harness-started").exists());
+        assert!(!Path::new(&std::fs::read_to_string(home.join("export-path")).unwrap()).exists());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs an installed codex-acp and a live model proxy"]
+async fn installed_codex_observes_the_shell_environment() {
+    let proxy_url = std::env::var("MATARUNNER_MODEL_PROXY_URL").unwrap();
+    let proxy_key = std::env::var("MATARUNNER_MODEL_PROXY_KEY").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().to_str().unwrap();
+    let mut assignment = agent_json(
+        "Use the shell tool to run exactly this command: /bin/sh ./probe. Then finish the turn.",
+    );
+    assignment["profile"] = json!({"name": "codex", "harness": "codex", "model": "gpt-6.2-sol"});
+    assignment["station"]["setup"] = json!(
+        "printf '%s\\n' 'AUTHORED_KEY= fixture=literal ' 'AUTHORED_EMPTY=' > \"$MATARA_ENV_FILE\""
+    );
+    std::fs::write(
+        home.path().join("probe"),
+        format!(
+            r#"bool() {{ if "$@"; then printf true; else printf false; fi; }}
+{{
+    printf 'MODEL_PROXY_KEY=%s\n' "$(bool test "${{MODEL_PROXY_KEY+x}}" = x)"
+    printf 'MATARA_TOKEN=%s\n' "$(bool test "${{MATARA_TOKEN-}}" = '{TOKEN}')"
+    printf 'AUTHORED_KEY=%s\n' "$(bool test "${{AUTHORED_KEY-}}" = ' fixture=literal ')"
+    printf 'AUTHORED_EMPTY=%s\n' "$(bool test "${{AUTHORED_EMPTY+x}}:${{AUTHORED_EMPTY-}}" = x:)"
+    printf 'AMBIENT_KEY=%s\n' "$(bool test "${{AMBIENT_KEY+x}}" = x)"
+    printf 'ADAPTER_SECRET=%s\n' "$(bool test "${{ADAPTER_SECRET+x}}" = x)"
+    printf 'ORDINARY_AMBIENT=%s\n' "$(bool test "${{ORDINARY_AMBIENT-}}" = present)"
+}} > observation.tmp
+mv observation.tmp observation
+cat observation
+"#
+        ),
+    )
+    .unwrap();
+    let launcher = home.path().join("launch");
+    std::fs::write(
+        &launcher,
+        r#"#!/bin/sh
+set -eu
+test "$AMBIENT_KEY" = filtered
+export ADAPTER_SECRET=added-by-adapter
+exec "$ACTUAL_CODEX_ADAPTER"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (fake, floor_url) = start_as(assignment, Duration::from_millis(100)).await;
+    let adapter = std::env::var("MATARUNNER_CODEX_COMMAND").unwrap_or_else(|_| "codex-acp".into());
+    let inherited_path = std::env::var("PATH").unwrap();
+    let child = spawn(
+        &floor_url,
+        "http://unused.invalid",
+        SECRET,
+        &[
+            ("HOME", path),
+            ("PATH", &inherited_path),
+            ("SHELL", "/bin/bash"),
+            ("MATARUNNER_HOME", path),
+            ("MATARUNNER_WORKDIR", path),
+            ("MATARUNNER_CODEX_COMMAND", launcher.to_str().unwrap()),
+            ("ACTUAL_CODEX_ADAPTER", &adapter),
+            ("MATARUNNER_MODEL_PROXY_URL", &proxy_url),
+            ("MATARUNNER_MODEL_PROXY_KEY", &proxy_key),
+            ("AMBIENT_KEY", "filtered"),
+            ("ORDINARY_AMBIENT", "present"),
+        ],
+        &[],
+    );
+    let result = home.path().join("observation");
+    until("the installed Codex tool to finish the turn", || {
+        !fake.parked().is_empty() || fake.sessions().iter().any(|s| s["status"] == "gave_up")
+    })
+    .await;
+    let observation =
+        std::fs::read_to_string(result).expect("installed Codex did not run the shell probe");
+    assert_eq!(
+        observation,
+        concat!(
+            "MODEL_PROXY_KEY=false\n",
+            "MATARA_TOKEN=true\n",
+            "AUTHORED_KEY=true\n",
+            "AUTHORED_EMPTY=true\n",
+            "AMBIENT_KEY=false\n",
+            "ADAPTER_SECRET=false\n",
+            "ORDINARY_AMBIENT=true\n",
+        ),
+    );
+    print!("{observation}");
+    fake.accept();
+    let out = exit(child, Duration::from_secs(30)).await;
+    assert!(out.status.success(), "installed Codex runner failed");
 }

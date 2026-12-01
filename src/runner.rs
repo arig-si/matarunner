@@ -1,4 +1,5 @@
 mod approval;
+mod setup;
 
 use self::approval::Approvals;
 
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    config::{Config, Secret},
+    config::{Config, MATARA_TOKEN, Secret},
     harness::{self, Harness, SystemPromptRoute, Tools, codex},
     heartbeat::Heartbeat,
     matara::{self, Agent as Assignment, ApprovalWake, Matara, Profile, StationApi, Woken},
@@ -72,7 +73,12 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     )
     .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) | Err(WorkExit::ItemEnded) => Ok(()),
+        Err(WorkExit::SetupFailed { reason, output }) => {
+            reporter.setup_failed(&reason, output);
+            reporter.flush_give_up(GAVE_UP_WITHIN).await;
+            Err(reason)
+        }
         Err(WorkExit::Signal) => Err(STOPPED_BY_SIGNAL.to_owned()),
         Err(WorkExit::Failed(e)) => {
             reporter.give_up(&retry::first_line(&e), None);
@@ -115,11 +121,14 @@ async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
         }
         None => preparing.await?,
     };
-    ready.set(Phase::Waiting);
     // With no fixed item, wait for the listener or the actor file to supply it.
     let connected = match early {
-        Some(c) => c,
+        Some(c) => {
+            ready.set(Phase::Handshaking);
+            c
+        }
         None => {
+            ready.set(Phase::Waiting);
             tracing::info!("waiting for the Work Item on POST /work_item");
             let assignment = ready.work_item().await?;
             connect(http, config, &assignment.id, assignment.run)?
@@ -147,6 +156,8 @@ async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
 
 enum WorkExit {
     Signal,
+    ItemEnded,
+    SetupFailed { reason: String, output: String },
     Failed(String),
 }
 
@@ -194,20 +205,70 @@ async fn work_on(
     ready: Readiness,
     installed: skills::Installed,
     connected: Connected,
-    assignment: Assignment,
+    mut assignment: Assignment,
     reporter: Reporter,
-    shutdown: Pin<&mut impl Future<Output = ()>>,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), WorkExit> {
     let Connected {
         matara,
         wakes,
-        approval_wake,
+        mut approval_wake,
         reopen,
         heartbeat,
     } = connected;
-    let approvals = Approvals::new(matara.clone(), reporter.clone(), approval_wake, config.poll);
     let mut ready = ready;
     let work_item_id = assignment.work_item_id.clone();
+    let profile = assignment.profile.clone().ok_or_else(|| {
+        format!(
+            "Work Item {} names no profile of its Station {}",
+            assignment.work_item_id, assignment.station.name
+        )
+    })?;
+    let mcp_servers = matara.mcp_servers(&assignment.station)?;
+    let run = matara.run().to_string();
+    let env = [
+        ("MATARA_URL", config.matara_url.as_str()),
+        ("MATARA_FLOOR_NAME", assignment.floor_name.as_str()),
+        ("MATARA_FLOOR_ID", assignment.floor_id.as_str()),
+        ("MATARA_REVISION_ID", assignment.revision_id.as_str()),
+        ("MATARA_STATION_NAME", assignment.station.name.as_str()),
+        ("MATARA_STATION_ID", assignment.station.id.as_str()),
+        ("MATARA_WORK_ORDER_ID", assignment.order_id.as_str()),
+        ("MATARA_WORK_ITEM_ID", work_item_id.as_str()),
+        ("MATARA_RUN", run.as_str()),
+        (MATARA_TOKEN, config.runner_token.expose()),
+    ];
+    let exports = if let Some(script) = assignment.station.setup.take() {
+        let home = harness::setup_home(&profile)?;
+        let stop = async {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => WorkExit::Signal,
+                Ok(_) = approval_wake.wait_for(|wake| wake.ended) => WorkExit::ItemEnded,
+            }
+        };
+        setup::run(script.expose(), &config.workdir, &env, home, stop).await?
+    } else {
+        setup::Exports::new()
+    };
+    let env: Vec<_> = env
+        .into_iter()
+        .chain(
+            exports
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.expose())),
+        )
+        .collect();
+    let harness = harness::for_profile(
+        &profile,
+        &config,
+        &installed,
+        &work_item_id,
+        &mcp_servers,
+        &env,
+    )?;
+    let approvals = Approvals::new(matara.clone(), reporter.clone(), approval_wake, config.poll);
+
     ready.set(Phase::Working);
     // after the phase: opening the file is not what /readyz waits for
     let transcript = Transcript::open(
@@ -251,14 +312,6 @@ async fn work_on(
             }
         });
     }
-    let profile = assignment.profile.clone().ok_or_else(|| {
-        format!(
-            "Work Item {} names no profile of its Station {}",
-            assignment.work_item_id, assignment.station.name
-        )
-    })?;
-    let mcp_servers = matara.mcp_servers(&assignment.station)?;
-    let harness = harness::for_profile(&profile, &config, &installed, &work_item_id, &mcp_servers)?;
     let has = if harness.takes_skills {
         installed.names.clone()
     } else {
@@ -283,6 +336,7 @@ async fn work_on(
     let Harness {
         name,
         transport,
+        launch_config: _launch_config,
         authenticate,
         tools,
         system_prompt,

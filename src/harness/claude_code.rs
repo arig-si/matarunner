@@ -125,8 +125,19 @@ pub fn harness(
     settings: &Value,
     home: &Path,
     skills: &Path,
+    assignment_env: &[(&str, &str)],
 ) -> Result<Harness, String> {
-    let settings = Settings::read(settings)?;
+    let mut settings = Settings::read(settings)?;
+    let profile_home = settings
+        .settings_json
+        .get_mut("env")
+        .and_then(Value::as_object_mut)
+        .and_then(|env| {
+            for (name, _) in assignment_env {
+                env.remove(*name);
+            }
+            env.get("HOME").and_then(Value::as_str).map(str::to_owned)
+        });
     let proxy = proxy.ok_or(
         "MATARUNNER_MODEL_PROXY_URL and MATARUNNER_MODEL_PROXY_KEY are required to run Claude Code",
     )?;
@@ -141,8 +152,10 @@ pub fn harness(
                 .env("CLAUDE_CONFIG_DIR", dir.display().to_string())
                 .env("DISABLE_AUTOUPDATER", "1")
                 .env("CLAUDE_AGENT_ACP_PROTOCOL", "v1")
-                .env("MCP_PROTOCOL_NEGOTIATION", "legacy"),
+                .env("MCP_PROTOCOL_NEGOTIATION", "legacy")
+                .envs(profile_home.map(|home| ("HOME", home))),
         ),
+        launch_config: None,
         authenticate: None,
         session_options: vec![("mode", settings.mode.id())],
         price_variant: None,

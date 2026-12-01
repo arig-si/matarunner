@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf, time::Dura
 
 use serde::Deserialize;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
 pub struct Secret(pub(crate) String);
 
 impl Secret {
@@ -82,12 +83,13 @@ pub struct Config {
     pub remote_acp: RemoteAcp,
 }
 
-pub const RUNNER_TOKEN: &str = "MATARUNNER_RUNNER_TOKEN";
+pub const MATARA_TOKEN: &str = "MATARA_TOKEN";
 
 const RUNNER_TOKEN_FILE: &str = "MATARUNNER_RUNNER_TOKEN_FILE";
 
-pub const CREDENTIALS: [&str; 10] = [
-    RUNNER_TOKEN,
+pub const CREDENTIALS: [&str; 11] = [
+    MATARA_TOKEN,
+    "MATARA_ENV_FILE",
     RUNNER_TOKEN_FILE,
     "MATARUNNER_MODEL_PROXY_KEY",
     "MATARUNNER_REMOTE_ACP_SECRET",
@@ -108,8 +110,8 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
             String::new()
         })
     };
-    let matara_url = required("MATARUNNER_MATARA_URL", "the HTTP(S) origin of Matara");
-    let station_id = required("MATARUNNER_STATION_ID", "the Station this runner works for");
+    let matara_url = required("MATARA_URL", "the HTTP(S) origin of Matara");
+    let station_id = required("MATARA_STATION_ID", "the Station this runner works for");
     let token_file = required(RUNNER_TOKEN_FILE, "a file containing the Work Item bearer");
     let mut runner_token = Secret(String::new());
     if !token_file.is_empty() {
@@ -120,8 +122,8 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
             )),
         }
     }
-    let work_item_id = var("MATARUNNER_WORK_ITEM_ID");
-    let raw_run = var("MATARUNNER_RUN");
+    let work_item_id = var("MATARA_WORK_ITEM_ID");
+    let raw_run = var("MATARA_RUN");
     let run = raw_run
         .as_deref()
         .and_then(|value| value.parse::<i64>().ok())
@@ -129,7 +131,7 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
     if run.is_none()
         && (raw_run.is_some() || work_item_id.is_some() || var("MATARUNNER_LISTEN").is_none())
     {
-        errors.push("MATARUNNER_RUN must be the nonnegative run assigned at launch".into());
+        errors.push("MATARA_RUN must be the nonnegative run assigned at launch".into());
     }
     let listen = var("MATARUNNER_LISTEN").and_then(|v| {
         v.parse::<SocketAddr>()
@@ -147,7 +149,7 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
     }
     if work_item_id.is_none() && listen.is_none() {
         errors.push(
-            "MATARUNNER_WORK_ITEM_ID or MATARUNNER_LISTEN is required: the Work Item, or where to be given it".into(),
+            "MATARA_WORK_ITEM_ID or MATARUNNER_LISTEN is required: the Work Item, or where to be given it".into(),
         );
     }
     let home = match var("MATARUNNER_HOME") {
@@ -174,7 +176,7 @@ pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, Vec<Str
         }
         _ => {
             if !matara_url.is_empty() {
-                errors.push("MATARUNNER_MATARA_URL must be an HTTP(S) origin".into());
+                errors.push("MATARA_URL must be an HTTP(S) origin".into());
             }
             matara_url
         }
@@ -331,7 +333,7 @@ mod tests {
         move |k| {
             map.get(k).cloned().or_else(|| match k {
                 RUNNER_TOKEN_FILE => Some(token_file.to_str().unwrap().into()),
-                "MATARUNNER_RUN" => Some("0".into()),
+                "MATARA_RUN" => Some("0".into()),
                 _ => None,
             })
         }
@@ -341,11 +343,11 @@ mod tests {
     fn requires_matara_the_station_and_a_way_to_its_work_item() {
         let errors = from_vars(|_| None).unwrap_err();
         for name in [
-            "MATARUNNER_MATARA_URL",
+            "MATARA_URL",
             RUNNER_TOKEN_FILE,
-            "MATARUNNER_RUN",
-            "MATARUNNER_STATION_ID",
-            "MATARUNNER_WORK_ITEM_ID or MATARUNNER_LISTEN",
+            "MATARA_RUN",
+            "MATARA_STATION_ID",
+            "MATARA_WORK_ITEM_ID or MATARUNNER_LISTEN",
         ] {
             assert!(
                 errors.iter().any(|e| e.starts_with(name)),
@@ -353,8 +355,8 @@ mod tests {
             );
         }
         let c = from_vars(vars(&[
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_STATION_ID", "s1"),
             ("MATARUNNER_LISTEN", "127.0.0.1:8080"),
             ("HOME", "/home/node"),
         ]))
@@ -363,8 +365,8 @@ mod tests {
         assert_eq!(c.listen, Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(c.home, PathBuf::from("/home/node/.matarunner"));
         let errors = from_vars(vars(&[
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_STATION_ID", "s1"),
             ("MATARUNNER_LISTEN", "8080"),
         ]))
         .unwrap_err();
@@ -374,9 +376,9 @@ mod tests {
     #[test]
     fn reads_credentials_and_prices_without_showing_secrets() {
         let c = from_vars(vars(&[
-            ("MATARUNNER_MATARA_URL", "http://matara.example/"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example/"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
             ("MATARUNNER_WORKDIR", "/work"),
             ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.example:8317/"),
             ("MATARUNNER_MODEL_PROXY_KEY", "cpk-key"),
@@ -403,9 +405,9 @@ mod tests {
     #[test]
     fn wants_both_halves_of_the_model_proxy() {
         let errors = from_vars(vars(&[
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
             ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.example"),
         ]))
         .unwrap_err();
@@ -415,9 +417,9 @@ mod tests {
     #[test]
     fn polls_every_minute_unless_told_otherwise() {
         let base = [
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
         ];
         assert_eq!(
             from_vars(vars(&base)).unwrap().poll,
@@ -441,9 +443,9 @@ mod tests {
     #[test]
     fn beats_every_five_seconds_unless_told_otherwise() {
         let base = [
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
         ];
         assert_eq!(
             from_vars(vars(&base)).unwrap().heartbeat,
@@ -467,9 +469,9 @@ mod tests {
     #[test]
     fn retries_failed_turns_by_default_and_as_told() {
         let base = [
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
         ];
         let r = from_vars(vars(&base)).unwrap().retry;
         assert_eq!(r, crate::retry::Policy::default());
@@ -511,9 +513,9 @@ mod tests {
     #[test]
     fn prices_the_codex_models_without_any_setting() {
         let c = from_vars(vars(&[
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
         ]))
         .unwrap();
         assert!(c.codex.prices["gpt-5.5"].output > 0.0);
@@ -529,9 +531,9 @@ mod tests {
     #[test]
     fn refuses_a_bad_price_table() {
         let errors = from_vars(vars(&[
-            ("MATARUNNER_MATARA_URL", "http://matara.example"),
-            ("MATARUNNER_WORK_ITEM_ID", "w1"),
-            ("MATARUNNER_STATION_ID", "s1"),
+            ("MATARA_URL", "http://matara.example"),
+            ("MATARA_WORK_ITEM_ID", "w1"),
+            ("MATARA_STATION_ID", "s1"),
             ("MATARUNNER_CODEX_PRICES", r#"{"m": {"input": 1}}"#),
         ]))
         .unwrap_err();
