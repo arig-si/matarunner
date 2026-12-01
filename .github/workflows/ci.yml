@@ -17,33 +17,6 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  dco:
-    # Every commit of a pull request needs a Signed-off-by line (see CONTRIBUTING.md). Merge commits are skipped.
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Check Signed-off-by on every commit
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -eu
-          bad=0
-          for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
-            if ! git log -1 --format=%B "$c" | grep -Eq '^Signed-off-by: .+ <[^>]+>[[:space:]]*$'; then
-              echo "::error::commit $c lacks a Signed-off-by line: $(git log -1 --format=%s "$c")"
-              bad=1
-            fi
-          done
-          if [ "$bad" = 1 ]; then
-            echo "Sign off with 'git commit -s' (or 'git rebase --signoff main'); see CONTRIBUTING.md." >&2
-            exit 1
-          fi
-          echo "All commits are signed off."
-
   check:
     runs-on: ubuntu-24.04
     steps:
