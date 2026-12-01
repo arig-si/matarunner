@@ -1,12 +1,11 @@
 name: DCO
 
-# Every commit of a pull request is signed off by its author, and the pull
-# request description repeats those sign-offs. Pull requests are squash-merged
-# with their description as the commit body, so the commit on main keeps every
-# sign-off. See CONTRIBUTING.md.
+# Every commit of a pull request is signed off by its author. Merge commits
+# (such as main merged into the branch) are skipped. Pull requests are
+# squash-merged, and GitHub carries the commits' Signed-off-by lines into the
+# commit on main. See CONTRIBUTING.md.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -23,15 +22,13 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Check sign-offs on the commits and in the description
+      - name: Check every commit is signed off by its author
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -eu
           trim() { sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
-          signoffs=$(mktemp)
           bad=0
           for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
             subject=$(git log -1 --format=%s "$c")
@@ -40,27 +37,13 @@ jobs:
             if [ -z "$lines" ]; then
               echo "::error::Commit ${c:0:7} has no Signed-off-by line: $subject"
               bad=1
-              continue
-            fi
-            if ! printf '%s\n' "$lines" | grep -qixF "Signed-off-by: $author"; then
+            elif ! printf '%s\n' "$lines" | grep -qixF "Signed-off-by: $author"; then
               echo "::error::Commit ${c:0:7} is not signed off by its author ($author): $subject"
               bad=1
             fi
-            printf '%s\n' "$lines" >> "$signoffs"
           done
           if [ "$bad" = 1 ]; then
-            echo "Sign off with 'git commit -s', or 'git rebase --signoff main' for a branch; see CONTRIBUTING.md." >&2
+            echo "Sign off with 'git commit -s'. To fix the last commit, run 'git commit --amend -s'; see CONTRIBUTING.md." >&2
             exit 1
           fi
-          body=$(printf '%s\n' "$PR_BODY" | trim)
-          missing=$(sort -u "$signoffs" | while IFS= read -r line; do
-            printf '%s\n' "$body" | grep -qxF "$line" || printf '%s\n' "$line"
-          done)
-          if [ -n "$missing" ]; then
-            echo "::error::The pull request description lacks Signed-off-by lines of its commits."
-            echo "Add these lines, each on its own line, to the end of the description:"
-            printf '%s\n' "$missing"
-            exit 1
-          fi
-          echo "All commits are signed off by their authors, and the description carries every sign-off:"
-          sort -u "$signoffs"
+          echo "All commits are signed off by their authors."
