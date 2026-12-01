@@ -267,6 +267,7 @@ impl Fake {
 pub fn agent_json(request: &str) -> Value {
     json!({
         "work_item_id": ITEM,
+        "floor_id": "floor-1", "floor_name": "Floor One", "revision_id": "rev-1", "order_id": "order-1",
         "title": "Plan the launch",
         "request": request,
         "acceptance": "The plan is written down",
@@ -275,7 +276,7 @@ pub fn agent_json(request: &str) -> Value {
         "handoff_rounds": 2,
         "push_back_round": 0,
         "commitment": null,
-        "station": {"id": "st-1", "name": "alpha", "title": "Lead", "job": "Splits work for others", "prompt": "Alpha's private prompt: be terse."},
+        "station": {"id": "st-1", "name": "alpha", "setup": null, "title": "Lead", "job": "Splits work for others", "prompt": "Alpha's private prompt: be terse."},
         "profile": {"name": "remote", "harness": "remote-acp", "model": "model-x", "effort": "high"},
         "stations": [{
             "name": "beta", "title": "Worker", "job": "Does small tasks", "load": 0,
@@ -328,6 +329,10 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
                 let mcp = mcp.clone();
                 async move { mcp.handle(req).await.map(Body::new) }
             }),
+        )
+        .route(
+            &format!("/work_items/{ITEM}/extensions/com.example.fixture/session"),
+            get(|| async { "extension-ready" }),
         )
         .route(&format!("/rest/v1/items/{ITEM}/agent"), get(agent))
         .route(&format!("/rest/v1/items/{ITEM}/wake"), get(wake))
@@ -386,7 +391,12 @@ async fn agent(State(f): State<Fake>) -> Response {
         }
         None => Value::Null,
     };
-    a["session"] = floor.sessions.last().cloned().unwrap_or(Value::Null);
+    a["session"] = floor
+        .sessions
+        .last()
+        .cloned()
+        .map(public_session)
+        .unwrap_or(Value::Null);
     Json(json!({"data": a})).into_response()
 }
 
@@ -394,10 +404,15 @@ async fn agent(State(f): State<Fake>) -> Response {
 async fn session(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let refuse = |floor: &mut Floor, status: u16, body: Value| {
+        // Exercise the runner's handling of an error response that echoes private output.
+        let detail = body["setup_output"]
+            .as_str()
+            .unwrap_or("refused by the fake")
+            .to_owned();
         floor.refused_sessions.push((status, body));
         (
             axum::http::StatusCode::from_u16(status).unwrap(),
-            Json(json!({"errors": {"detail": "refused by the fake"}})),
+            Json(json!({"errors": {"detail": detail}})),
         )
             .into_response()
     };
@@ -414,7 +429,14 @@ async fn session(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
         return refuse(&mut floor, 409, body);
     }
     floor.sessions.push(body.clone());
-    Json(json!({"data": {"session": body}})).into_response()
+    Json(json!({"data": {"session": public_session(body)}})).into_response()
+}
+
+fn public_session(mut report: Value) -> Value {
+    if let Some(report) = report.as_object_mut() {
+        report.remove("setup_output");
+    }
+    report
 }
 
 /// Matara `PUT /rest/v1/items/{id}/heartbeat`.
@@ -827,11 +849,11 @@ pub fn spawn(
     std::fs::write(&token_file, TOKEN).unwrap();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_matarunner"));
     cmd.env_clear()
-        .env("MATARUNNER_MATARA_URL", floor_url)
-        .env("MATARUNNER_STATION_ID", STATION)
+        .env("MATARA_URL", floor_url)
+        .env("MATARA_STATION_ID", STATION)
         .env("MATARUNNER_RUNNER_TOKEN_FILE", token_file)
-        .env("MATARUNNER_RUN", "1")
-        .env("MATARUNNER_WORK_ITEM_ID", ITEM)
+        .env("MATARA_RUN", "1")
+        .env("MATARA_WORK_ITEM_ID", ITEM)
         .env("MATARUNNER_HOME", home)
         .env("MATARUNNER_WORKDIR", std::env::temp_dir())
         .env("MATARUNNER_REMOTE_ACP_URL", remote_url)

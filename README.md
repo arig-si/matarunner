@@ -46,14 +46,14 @@ shows a manual launch using the included test driver.
 
 The Floor runtime assigns a Work Item and run number and supplies an item-bound bearer. The runner sends that bearer on every Matara request. JSON responses are under `data`. See the [Runner API](https://github.com/arig-si/matara/blob/main/docs/runner-api.md) for the wire contract.
 
-The Docker runtime reads launch details from the paginated Floor runs endpoint. It launches with `max(actual.run + 1, wanted.run)`, treating missing Actual as run 0. The first launch uses run 1 when Wanted starts at run 0. It reports running with that generation before creating the container and supplies the same run in `MATARUNNER_RUN`. Matara accepts Actual, heartbeat and Session reports at or above stored `actual.run` and refuses lower generations with 409 and no state change. `wanted.run` requests a replacement and can differ from `actual.run`.
+The Docker runtime reads launch details from the paginated Floor runs endpoint. It launches with `max(actual.run + 1, wanted.run)`, treating missing Actual as run 0. The first launch uses run 1 when Wanted starts at run 0. It reports running with that generation before creating the container and supplies the same run in `MATARA_RUN`. Matara accepts Actual, heartbeat and Session reports at or above stored `actual.run` and refuses lower generations with 409 and no state change. `wanted.run` requests a replacement and can differ from `actual.run`.
 
 The runtime copies the item bearer to `/run/matara/token` before starting the container, owned by UID 1000 with mode 0400, and points `MATARUNNER_RUNNER_TOKEN_FILE` there.
 
-1. Once the runner knows its Work Item, it starts heartbeat and wake. With `MATARUNNER_WORK_ITEM_ID` set, this happens before Skill preparation.
-2. `GET /rest/v1/stations/{station_id}/setup` gives the Revision, assigned Skills and `load_on_start`. The runner downloads each archive from `GET /rest/v1/revisions/{revision_id}/skills/{name}`, checks its size and SHA-256, validates the archive and unpacks it into `<MATARUNNER_HOME>/skills/<name>`. A failed setup or Skill download ends startup.
-3. With `MATARUNNER_LISTEN` set, `GET /readyz` reports the phase. If no item ID was supplied at launch, use the private listener's `POST /work_item {"id":"…","run":1}` after readiness, with the assigned run in place of 1. The runner takes one assignment and uses the item bearer provisioned at startup. Start a new process with a new item bearer to assign a different item.
-4. `GET /rest/v1/items/{id}/agent` gives the Work Item, Station, profile and input Attachments, along with lifecycle and unread-inbox state. The runner checks the Station ID, builds the Station prompt and starts the profile's ACP harness with its model, effort and Matara tools. Accepted or cancelled items exit before another turn.
+1. Once the runner knows its Work Item, it starts heartbeat and wake. With `MATARA_WORK_ITEM_ID` set, this happens before Skill preparation.
+2. `GET /rest/v1/stations/{station_id}/setup` gives the Revision, assigned Skills and `load_on_start`. The runner downloads each archive from `GET /rest/v1/revisions/{revision_id}/skills/{name}`, checks its size and SHA-256, validates the archive and unpacks it into `<MATARUNNER_HOME>/skills/<name>`. A failed Skills lookup or download ends startup.
+3. With `MATARUNNER_LISTEN` set, `GET /readyz` reports the phase. If no item ID was supplied at launch, use the private listener's `POST /work_item {"id":"…","run":1}` after readiness, with the assigned run in place of 1. The response reports `handshaking` while the runner prepares the assignment. The runner takes one assignment and uses the item bearer provisioned at startup. Start a new process with a new item bearer to assign a different item.
+4. `GET /rest/v1/items/{id}/agent` gives the Work Item, its Floor and pinned Revision, the supplying Station and its setup script, the Profile, input Attachments, and its lifecycle and unread-inbox state. The runner checks the Work Item and Station IDs. Accepted or cancelled items exit. For Claude Code and Codex it runs any [Station setup](#station-setup) before opening the transcript, starting ACP or reporting that the runner is ready to work.
 5. The first prompt includes any assigned Skills to load, then the request or handoff instructions. External links stay as links and receive no bearer from the runner. The runner downloads Files from their exact item-relative paths on the configured Matara origin, with redirects disabled. Raw Skill and File downloads use `Accept: */*`. After checking size and SHA-256, the runner supplies File paths under `<MATARUNNER_HOME>/inputs/<item-id>/<sha256>`. The agent can pass a File to a child by `file_sha256`.
 6. After each turn, the runner sends transcript parts in the background, files spend once with `POST /rest/v1/items/{id}/spend`, and reads the item again. Spend is rounded half up to whole nanodollars, and token counts are capped at Matara's signed 64-bit limit. With inbox entries pending, the runner starts a turn asking the agent to read the inbox. Otherwise, it calls `PUT /rest/v1/items/{id}/parked` with an empty body and waits for a wake or the poll interval. A failed parked call is logged, and an agent read preserves the parked mark. On acceptance the runner refreshes the item and exits. On cancellation during a turn it cancels the prompt, files the final reports and exits.
 
@@ -63,7 +63,44 @@ The runtime copies the item bearer to `/run/matara/token` before starting the co
    - A turn that ends without an error starts the count over.
 8. Gives up and exits non-zero, with the reason logged, when the retries of a turn are spent, or when the harness exits or disconnects. It first reports `gave_up` with the reason and waits for it to be taken, at most 15 seconds from that report, in which time it also sends what is left of the transcript and the harness closes. Once the session is over, a harness that has not closed the connection within 10 seconds is left behind.
 
-Before it exits, for any reason but a crash, it sends what is left of the transcript, waiting at most 5 seconds.
+Before it exits, an active session sends what is left of the transcript, waiting at most 5 seconds.
+
+## Station setup
+
+A Station may provide a shell script to run once per local runner launch, after assignment and Skill preparation. The runner passes it to `/bin/sh -s` on stdin with the same Unix user, home directory and session working directory as the harness. Files and tool configuration created during setup are available to the harness and its shell. A warm wake or an ACP resume reuses the setup from the original launch.
+
+```yaml
+- name: clerk
+  extensions:
+    com.example.tickets:
+      queues: [billing, returns]
+      may: { read: true, close: false }
+  setup: |
+    mkdir -p ~/.config/tickets
+    curl -fsS -H "Authorization: Bearer $MATARA_TOKEN" \
+      "$MATARA_URL/work_items/$MATARA_WORK_ITEM_ID/extensions/com.example.tickets/session" \
+      > ~/.config/tickets/session.json
+    printf '%s\n' 'TICKETS_QUEUE=billing' >> "$MATARA_ENV_FILE"
+```
+
+To export variables to the local harness and its tool shells, write UTF-8 `NAME=value` lines to the fresh, private file named by `MATARA_ENV_FILE`. The first `=` separates the name from the literal value. Empty values are valid. Use POSIX identifiers and reserve `MATARA_*` for the runner. The last assignment to a name wins and overrides inherited and profile environment values. An invalid line holds the Work Item before the harness starts. The runner removes the file as soon as setup finishes or is interrupted, and keeps the values out of process arguments, diagnostics and the reused harness configuration.
+
+Setup and both local harnesses' tool shells receive these values:
+
+| Variable | Value |
+|---|---|
+| `MATARA_URL` | The configured HTTP(S) Matara origin without a trailing slash |
+| `MATARA_FLOOR_NAME` | The Floor name |
+| `MATARA_FLOOR_ID` | The Floor ID |
+| `MATARA_REVISION_ID` | The Work Order's pinned Revision ID |
+| `MATARA_STATION_NAME` | The supplying Station name |
+| `MATARA_STATION_ID` | The supplying Station ID |
+| `MATARA_WORK_ORDER_ID` | The Work Order ID |
+| `MATARA_WORK_ITEM_ID` | The assigned Work Item ID |
+| `MATARA_RUN` | The assigned launch generation in decimal |
+| `MATARA_TOKEN` | The Work Item bearer read from `MATARUNNER_RUNNER_TOKEN_FILE` |
+
+A failed setup script holds the Work Item with a generic reason. The runner includes the last 2,000 characters of the script's combined standard output and standard error in the Session report's private `setup_output` field, visible to authorized people on the Work Order. The runner reads the export file only after a successful script exit. Successful output is discarded. The runner keeps heartbeat and wake active during setup and stops setup and its process group on item cancellation, final end or runner shutdown.
 
 ## Heartbeat
 
@@ -84,6 +121,7 @@ The runner sends `PUT /rest/v1/items/{id}/session` with `status`, the assigned `
 | A turn refused by a model limit | `waiting {waiting_for: model_account, until, reason, turn}`, `reason` the error's first line |
 | Any other failed turn | `retrying {until, reason, retry, retries, turn}` |
 | Retries spent, or the harness lost | `gave_up {reason, turn}` |
+| Station setup failed | `gave_up {reason, setup_output}` |
 | Each resume handshake, and each wake that led to no turn | the current status again |
 
 Reports go in the background and coalesce to the latest status. Transport errors, 408, 429 and 5xx retry with exponential backoff from 1 to 30 seconds. A newer status starts its own backoff. A 401 stops Session reporting with that credential, and a 409 drops the report for a superseded run.
@@ -246,21 +284,21 @@ out-of-scope permissions or amend policy.
 
 ## Configuration
 
-Environment variables configure startup. The runner reads the item credential once at startup and removes credential variables from its environment, with any `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY` and `MODEL_PROXY_KEY` it inherited; each harness process gets only its own.
+Environment variables configure startup. The runner reads the item credential once at startup and removes credential variables from its environment, with any `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY` and `MODEL_PROXY_KEY` it inherited. Each local harness gets its configured model proxy credential and the Work Item bearer.
 
 The harnesses never hold a subscription or API key, only the model proxy's:
 
 - Claude Code gets `ANTHROPIC_BASE_URL` set to the proxy URL and `ANTHROPIC_AUTH_TOKEN` set to the proxy key.
-- Codex uses `<MATARUNNER_HOME>/codex/<item-id>` as its `CODEX_HOME`, whose `config.toml` sets `model_provider = "matara"` and `[model_providers.matara]` with `base_url = "<proxy URL>/v1"`, `env_key = "MODEL_PROXY_KEY"` and `wire_api = "responses"`, and the proxy key as `MODEL_PROXY_KEY`. In the default mode, Codex runs commands without asking and without its own sandbox (`approval_policy = "never"`, `sandbox_mode = "danger-full-access"`, and the codex-acp mode `agent-full-access`): the container is the sandbox.
+- Codex uses `<MATARUNNER_HOME>/codex/<item-id>` as its `CODEX_HOME`, whose `config.toml` sets `model_provider = "matara"` and `[model_providers.matara]` with `base_url = "<proxy URL>/v1"`, `env_key = "MODEL_PROXY_KEY"` and `wire_api = "responses"`, and supplies the proxy key in the Codex process environment. If a setup export uses the same name, the runner selects another variable for the proxy key. The proxy credential is excluded from Codex tool shells. Codex applies its native default shell filtering. The runner supplies trusted identity and explicit setup exports through the native policy's `set` table in a private launch-only config. The runner restores the value-free config when the harness exits. Codex reserves some names for its own use, such as `CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN`, and still removes them from tool shells even if setup exports them. In the default mode, Codex runs commands without asking and without its own sandbox (`approval_policy = "never"`, `sandbox_mode = "danger-full-access"`, and the codex-acp mode `agent-full-access`): the container is the sandbox.
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `MATARUNNER_MATARA_URL` | yes | HTTP(S) Matara origin, such as `https://matara.example` |
+| `MATARA_URL` | yes | HTTP(S) Matara origin, such as `https://matara.example` |
 | `MATARUNNER_RUNNER_TOKEN_FILE` | yes | File containing the Work Item bearer. The runner trims surrounding whitespace |
-| `MATARUNNER_RUN` | fixed item | Assigned nonnegative launch generation |
-| `MATARUNNER_STATION_ID` | yes | The Station whose Skills the runner installs and whose Work Item it runs |
-| `MATARUNNER_WORK_ITEM_ID` | this or `MATARUNNER_LISTEN` | Fixed Work Item to run. Otherwise the runner waits for an assignment |
-| `MATARUNNER_LISTEN` | this or `MATARUNNER_WORK_ITEM_ID` | Bind address for `/readyz` and `/work_item`. Use a loopback address such as `127.0.0.1:8080` for host-local access |
+| `MATARA_RUN` | fixed item | Assigned nonnegative launch generation |
+| `MATARA_STATION_ID` | yes | The Station whose Skills the runner installs and whose Work Item it runs |
+| `MATARA_WORK_ITEM_ID` | this or `MATARUNNER_LISTEN` | Fixed Work Item to run. Otherwise the runner waits for an assignment |
+| `MATARUNNER_LISTEN` | this or `MATARA_WORK_ITEM_ID` | Bind address for `/readyz` and `/work_item`. Use a loopback address such as `127.0.0.1:8080` for host-local access |
 | `MATARUNNER_WORK_ITEM_FROM` | no | Substrate actor assignment file read on readiness probes. Requires `MATARUNNER_LISTEN` |
 | `MATARUNNER_HOME` | no | The runner's own folder, emptied of Skills at start: `skills/` and Claude Code's `claude/`; `$HOME/.matarunner` by default |
 | `MATARUNNER_WORKDIR` | no | Absolute working directory of the session; the current directory by default |
@@ -315,7 +353,7 @@ cargo build --locked
 cargo test --locked
 ```
 
-`tests/acceptance.rs` runs the runner and the scripted remote ACP driver against an authenticated Matara stub. `tests/setup.rs` covers readiness, Skill preparation and the spawned Claude Code adapter path using the same driver as a stdio stub.
+`tests/acceptance.rs` runs the runner and the scripted remote ACP driver against an authenticated Matara stub. `tests/setup.rs` covers readiness, Skill preparation and both local harness launch paths using the same driver as a stdio stub. With `codex-acp` installed and the model proxy variables configured, run the installed Codex shell smoke test with `cargo test --test setup installed_codex_observes_the_shell_environment -- --ignored --nocapture`.
 
 ### Test driver
 
@@ -359,10 +397,10 @@ item, save it in a file readable only by your user, and set `TOKEN_FILE` to
 that file's path. [Runtime API](https://github.com/arig-si/matara/blob/main/docs/runtime-api.md)
 
 ```sh
-MATARUNNER_MATARA_URL=http://localhost:4000 \
+MATARA_URL=http://localhost:4000 \
   MATARUNNER_RUNNER_TOKEN_FILE="$TOKEN_FILE" \
-  MATARUNNER_WORK_ITEM_ID="$ITEM_ID" MATARUNNER_STATION_ID="$STATION_ID" \
-  MATARUNNER_RUN="$RUN" MATARUNNER_HOME="$(mktemp -d)" \
+  MATARA_WORK_ITEM_ID="$ITEM_ID" MATARA_STATION_ID="$STATION_ID" \
+  MATARA_RUN="$RUN" MATARUNNER_HOME="$(mktemp -d)" \
   MATARUNNER_REMOTE_ACP_URL=http://localhost:7070/acp \
   MATARUNNER_REMOTE_ACP_SECRET=local-matara-smoke target/debug/matarunner
 ```

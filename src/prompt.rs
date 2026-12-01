@@ -137,6 +137,10 @@ mod tests {
     fn agent() -> Agent {
         Agent {
             work_item_id: "w".into(),
+            order_id: "o".into(),
+            floor_id: "f".into(),
+            floor_name: "Floor".into(),
+            revision_id: "rev".into(),
             title: "t".into(),
             request: "r".into(),
             attempt: 1,
@@ -154,6 +158,7 @@ mod tests {
                 job: Some("Plans the work".into()),
                 prompt: Some("Be brief.".into()),
                 mcp_servers: vec![],
+                setup: None,
             },
             profile: None,
             stations: vec![Target {

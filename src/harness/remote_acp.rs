@@ -15,6 +15,7 @@ pub fn harness(c: &RemoteAcp) -> Result<Harness, String> {
     Ok(Harness {
         name: NAME,
         transport: Transport::Dial { url, secret },
+        launch_config: None,
         authenticate: None,
         session_options: vec![],
         price_variant: None,
