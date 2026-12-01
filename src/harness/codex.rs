@@ -162,8 +162,21 @@ pub fn harness(
     )?;
     let key_var = proxy_key_var(assignment_env);
     let base = config_toml(&proxy.url, servers, settings, &key_var);
+    // The native CLI prepends its own tools. Restore the Station's PATH in its tool commands.
+    let station_path = std::env::var("PATH").ok();
+    // Git inherits this from the adapter after the runner adds scoped authorization.
+    let mut shell_env: Vec<_> = assignment_env
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name != "GIT_CONFIG_PARAMETERS")
+        .collect();
+    if !shell_env.iter().any(|(name, _)| *name == "PATH")
+        && let Some(path) = station_path.as_deref()
+    {
+        shell_env.push(("PATH", path));
+    }
     let launch_config = link_skills(home, skills)
-        .and_then(|()| LaunchConfig::new(home, &base, assignment_env))
+        .and_then(|()| LaunchConfig::new(home, &base, &shell_env))
         .map_err(|e| format!("cannot write Codex's config in {}: {e}", home.display()))?;
     Ok(Harness {
         name: NAME,
