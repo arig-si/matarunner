@@ -267,7 +267,7 @@ impl Fake {
 pub fn agent_json(request: &str) -> Value {
     json!({
         "work_item_id": ITEM,
-        "floor_id": "floor-1", "floor_name": "Floor One", "revision_id": "rev-1", "order_id": "order-1",
+        "floor_id": "floor-1", "floor_name": "Floor One", "revision_id": "rev-1", "revision_number": 12, "order_id": "order-1",
         "title": "Plan the launch",
         "request": request,
         "acceptance": "The plan is written down",

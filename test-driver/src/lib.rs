@@ -149,6 +149,7 @@ pub async fn serve_stdio(options: Options, record: Record) -> Result<(), String>
         "MATARA_FLOOR_NAME": std::env::var("MATARA_FLOOR_NAME").ok(),
         "MATARA_FLOOR_ID": std::env::var("MATARA_FLOOR_ID").ok(),
         "MATARA_REVISION_ID": std::env::var("MATARA_REVISION_ID").ok(),
+        "MATARA_REVISION": std::env::var("MATARA_REVISION").ok(),
         "MATARA_STATION_NAME": std::env::var("MATARA_STATION_NAME").ok(),
         "MATARA_STATION_ID": std::env::var("MATARA_STATION_ID").ok(),
         "MATARA_WORK_ORDER_ID": std::env::var("MATARA_WORK_ORDER_ID").ok(),

@@ -730,7 +730,7 @@ test -n "$MATARA_TOKEN"
 printf 'ran\n' >> setup-runs
 curl -fsS -H "Authorization: Bearer $MATARA_TOKEN" \
   "$MATARA_URL/work_items/$MATARA_WORK_ITEM_ID/extensions/com.example.fixture/session" > "$HOME/setup-file"
-printf '%s\n' "$MATARA_URL" "$MATARA_FLOOR_NAME" "$MATARA_FLOOR_ID" "$MATARA_REVISION_ID" "$MATARA_STATION_NAME" "$MATARA_STATION_ID" "$MATARA_WORK_ORDER_ID" "$MATARA_WORK_ITEM_ID" "$MATARA_RUN" > setup-context
+printf '%s\n' "$MATARA_URL" "$MATARA_FLOOR_NAME" "$MATARA_FLOOR_ID" "$MATARA_REVISION_ID" "$MATARA_REVISION" "$MATARA_STATION_NAME" "$MATARA_STATION_ID" "$MATARA_WORK_ORDER_ID" "$MATARA_WORK_ITEM_ID" "$MATARA_RUN" > setup-context
 export SETUP_ONLY=hidden
 test -f "$MATARA_ENV_FILE"
 test "$(stat -c %a "$MATARA_ENV_FILE")" = 600
@@ -768,6 +768,7 @@ printf 'success-output-marker\n'
                 ("SETUP_TEST_WORKDIR", workdir.to_str().unwrap()),
                 ("SETUP_TEST_HARNESS", harness),
                 ("MATARA_FLOOR_ID", "wrong-floor"),
+                ("MATARA_REVISION", "99"),
                 ("AMBIENT_SECRET", "ambient-private-marker"),
                 ("ORDINARY_AMBIENT", "present"),
                 ("STATION_KEY", "ambient-collision"),
@@ -820,6 +821,7 @@ printf 'success-output-marker\n'
             ("MATARA_FLOOR_NAME", "Floor One"),
             ("MATARA_FLOOR_ID", "floor-1"),
             ("MATARA_REVISION_ID", "rev-1"),
+            ("MATARA_REVISION", "12"),
             ("MATARA_STATION_NAME", "alpha"),
             ("MATARA_STATION_ID", STATION),
             ("MATARA_WORK_ORDER_ID", "order-1"),

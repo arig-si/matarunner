@@ -93,6 +93,7 @@ Setup and both local harnesses' tool shells receive these values:
 | `MATARA_FLOOR_NAME` | The Floor name |
 | `MATARA_FLOOR_ID` | The Floor ID |
 | `MATARA_REVISION_ID` | The Work Order's pinned Revision ID |
+| `MATARA_REVISION` | The Work Order's pinned Revision number as a decimal string |
 | `MATARA_STATION_NAME` | The supplying Station name |
 | `MATARA_STATION_ID` | The supplying Station ID |
 | `MATARA_WORK_ORDER_ID` | The Work Order ID |

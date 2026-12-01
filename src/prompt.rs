@@ -141,6 +141,7 @@ mod tests {
             floor_id: "f".into(),
             floor_name: "Floor".into(),
             revision_id: "rev".into(),
+            revision_number: 12,
             title: "t".into(),
             request: "r".into(),
             attempt: 1,
