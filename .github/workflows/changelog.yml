@@ -1,0 +1,36 @@
+name: Changelog
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: changelog-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changelog:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check that CHANGELOG.md has an entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SKIP: ${{ contains(github.event.pull_request.labels.*.name, 'no changelog') }}
+        run: |
+          set -eu
+          if [ "$SKIP" = true ]; then
+            echo "Labelled 'no changelog': no entry needed."
+            exit 0
+          fi
+          if gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename' | grep -qx CHANGELOG.md; then
+            echo "CHANGELOG.md is updated."
+          else
+            echo "::error::Add an entry under [Unreleased] in CHANGELOG.md, or label the pull request 'no changelog' if users won't notice the change."
+            exit 1
+          fi

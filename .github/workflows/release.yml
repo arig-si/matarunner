@@ -9,7 +9,31 @@ permissions:
   packages: write
 
 jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Release notes from CHANGELOG.md
+        run: |
+          set -eu
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v=Unreleased; fi
+          if ! awk -v v="$v" '
+              /^## \[/ { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+              found { print }
+              END { if (!found) exit 1 }
+            ' CHANGELOG.md > release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for $v. The version-bump pull request renames [Unreleased] to [$v] - <date>."
+            exit 1
+          fi
+          cat release-notes.md
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
   image:
+    needs: notes
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -55,3 +79,18 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    needs: [notes, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-notes
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
