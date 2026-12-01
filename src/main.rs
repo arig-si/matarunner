@@ -1,3 +1,4 @@
+mod check_image;
 mod config;
 mod harness;
 mod heartbeat;
@@ -17,6 +18,12 @@ use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-image")
+    {
+        return check_image::run();
+    }
     let config = match config::from_vars(|k| std::env::var(k).ok()) {
         Ok(c) => c,
         Err(errors) => {

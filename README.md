@@ -1,6 +1,12 @@
 # matarunner
 
-> Looking to install and use Matara? Start at the [quickstart](https://arig-si.github.io/getting-started/quickstart/). This repository is one of Matara's components; the stack started by the `matara` command downloads and runs it for you when a Station uses the default runner image.
+Every Docker Station receives the runner and adapters from the installed
+Matara release. Start with any compatible image, add only the tools your
+Station needs, and set the image on the Floor. You can keep the same Station
+image across Matara updates because the Docker runtime supplies the runner
+and adapters at launch. See the
+[Matara quickstart](https://arig-si.github.io/getting-started/quickstart/) and
+[Station image compatibility](#station-image-compatibility).
 
 > Found a bug or have an idea for this component? Open an issue in [arig-si/matara-ce](https://github.com/arig-si/matara-ce/issues). This repository does not take issues; report security problems privately through its Security tab.
 
@@ -15,19 +21,37 @@ reports progress, usage and transcripts to Matara.
 
 ## Install and run
 
-Use Docker to build the runner image from this repository. Choose a tag for
-your installation and pass it as `RUNNER_IMAGE`.
+### Use a custom Station image
+
+Choose a compatible image with the tools your Station needs, or install those
+tools in a compatible base image. Set `runtime.docker.image` on the Floor
+Revision to your image reference. The Docker runtime mounts the installed
+release payload and supplies the item ID, Station ID, launch generation and
+item token. For local Codex and Claude Code harnesses, also configure a model
+proxy. See [Station image compatibility](#station-image-compatibility) and
+[Configuration](#configuration).
+
+Matara starts the runner directly, so neither the image's `ENTRYPOINT` nor
+its `CMD` runs. Move any service startup or other container preparation they
+performed into the [Station's setup script](#station-setup). Matara mounts
+its own volumes at `/home/matarunner` and `/work`, hiding any files the image
+places there from the Station.
+
+### Build the release donor image
+
+Developers and operators building the release donor itself can use this
+repository's `image` target. Set `RUNNER_IMAGE` to the tag you want to build.
 
 ```sh
 docker build --target image --tag "$RUNNER_IMAGE" .
 ```
 
-For a Docker-managed Floor, set `runtime.docker.image` on the Floor Revision
-to the image reference you supply. The Docker runtime starts a runner for
-each assigned Work Item and provides the item ID, Station ID, launch
-generation and item token. For local Codex and Claude Code harnesses, also
-configure a model proxy. See the [image contents](#image-contents) and
-[configuration](#configuration).
+Set `MATARA_DOCKER_RUNNER_IMAGE` in the Docker runtime to use that donor. The
+donor supplies the runner payload for every Docker Station and also serves as
+the Station image when the Floor Revision does not select an image.
+See [Image contents](#image-contents).
+
+### Install the runner binary directly
 
 To install the runner binary directly, install the Rust toolchain pinned in
 [rust-toolchain.toml](rust-toolchain.toml), then run this from the repository root.
@@ -329,23 +353,45 @@ Example price table:
 
 ## Image contents
 
-The image includes both local ACP adapters, `claude-agent-acp` and `codex-acp`,
-and supports `remote-acp`. The runner starts the harness selected by the
-Work Item's Profile. An image you supply must include the adapters required
-by your Profiles.
+The release image supplies a read-only payload at `/opt/matara/v1`. It holds
+the static `bin/matarunner`, the two local ACP launchers `bin/claude-agent-acp`
+and `bin/codex-acp`, their complete adapters under `harness/`, and the private
+`runtime/node` with its extra library under `runtime/lib/`. Docker executes
+the runner and configures both launcher commands by absolute path. The
+Work Item's Profile selects the harness, including `remote-acp`.
 
 The Debian image runs as UID 1000 with home `/home/matarunner` and work
 directory `/work`. It includes Git, jq, ripgrep, fd, FFmpeg, curl, SQLite and a C
 toolchain. mise provides Node, Python, Rust and uv. Projects can select their
-tool versions with `mise.toml` or `.tool-versions`. The adapters use the
-image's pinned Node version.
+tool versions with `mise.toml` or `.tool-versions`. Tools launched by the
+harness use the Station's PATH, including any Station setup PATH export.
 
 Headless Chromium and the Playwright packages for Node and Python ship in the
 image. `PLAYWRIGHT_BROWSERS_PATH` locates the browser in `/opt/pw`, and
 `NODE_PATH` makes Playwright available to Node's `require()`. Use
 `playwright-node` for the Node CLI and `playwright` for the Python CLI.
-Git uses the image's system identity unless overridden by repository settings
-or the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` environment variables.
+The runner keeps the Station's Git config and identity variables and fills
+missing Git user config with `Matara Agent <agent@matara.invalid>` in the
+writable home. Local harnesses inherit the launch home and use `/bin/sh`
+when the Station does not provide a valid `SHELL`.
+
+### Station image compatibility
+
+Use a Linux image on the donor architecture with Debian-stable-compatible
+glibc and its platform loader, libstdc++, libgcc, executable `/bin/sh`, Git on
+PATH, and writable `/tmp`. Debian stable slim with Git is the baseline. Add
+trusted CA roots for HTTPS services that use the image trust store. Docker
+launches as numeric UID and GID 1000 with writable `/work` and
+`/home/matarunner`.
+
+The runtime first checks OS and architecture and executes
+`/opt/matara/v1/bin/matarunner --check-image` with the launch user, PATH, and
+temporary work and home mounts. The static runner checks `/bin/sh`, Git,
+private Node startup, and file creation and removal under `/tmp`, in that
+order. It emits one JSON object, `{"version":1,"result":"ok"}`, and exits 0
+on success. The first failed check reports `shell`, `git`, `abi`, or `tmp`
+in `result` and exits 78. This path runs before normal runner configuration
+and uses no credentials.
 
 ## Development
 

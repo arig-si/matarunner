@@ -1,0 +1,11 @@
+#!/bin/sh
+root=${0%/*}/..
+adapter=${0##*/}
+case "$adapter" in
+    claude-agent-acp) unset CLAUDE_CODE_EXECUTABLE ;;
+    codex-acp)
+        unset CODEX_PATH
+        export PATH="$root/harness/codex-path${PATH:+:$PATH}"
+        ;;
+esac
+exec "$root/runtime/node" "$root/harness/bin/$adapter" "$@"

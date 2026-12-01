@@ -108,19 +108,46 @@ RUN --network=none MISE_CACHE_DIR=/tmp/mise playwright-node install --only-shell
 ENV MATARUNNER_WORKDIR=/work
 WORKDIR /work
 
-# Both ACP adapters, each installed apart from the tools above and run on the default Node by its
-# full path, so a project's Node version never decides what runs an adapter. The harness is not a
-# property of the image: the runner starts the one the Work Item's profile names, from PATH.
-# matarunner is copied in last, so a change to it leaves the adapters' layer as it is.
-FROM harness AS image
-RUN export MISE_CACHE_DIR=/tmp/mise && node=$(mise which node) \
- && npm install -g --omit=dev --cache /tmp/npm --prefix /opt/harness \
-      @agentclientprotocol/claude-agent-acp@0.109.1 @agentclientprotocol/codex-acp@2.9.0 \
- && rm -rf /tmp/mise /tmp/npm \
+# Build a relocatable payload separately from the Station tools.
+FROM harness AS payload
+RUN apt-get update && apt-get install -y --no-install-recommends patchelf libatomic1
+COPY <<'JSON' /opt/matara/v1/harness/lib/package.json
+{
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.109.1",
+    "@agentclientprotocol/codex-acp": "2.9.0"
+  },
+  "overrides": { "@openai/codex": "0.171.0" }
+}
+JSON
+# Codex re-prepends the upstream codex-path directory inside exec_command. Keep its
+# contents for the native process without letting that directory shadow Station tools.
+RUN export MISE_CACHE_DIR=/tmp/mise \
+ && payload=/opt/matara/v1 \
+ && install -D -m 755 "$(mise which node)" "$payload/runtime/node" \
+ && install -D -m 644 "$(gcc -print-file-name=libatomic.so.1)" "$payload/runtime/lib/libatomic.so.1" \
+ && patchelf --set-rpath '$ORIGIN/lib' "$payload/runtime/node" \
+ && npm install --omit=dev --include=optional --cache /tmp/npm --prefix "$payload/harness/lib" \
+ && set -- "$payload"/harness/lib/node_modules/@openai/codex-linux-*/vendor/*/codex-path \
+ && test "$#" -eq 1 \
+ && codex_vendor=${1%/codex-path} \
+ && mv "$1" "$codex_vendor/codex-resources/" \
+ && ln -sr "$codex_vendor/codex-resources/codex-path" "$payload/harness/codex-path" \
+ && manifest="$codex_vendor/codex-package.json" \
+ && jq '.pathDir = "codex-resources/codex-path"' "$manifest" > "$manifest.tmp" \
+ && mv "$manifest.tmp" "$manifest" \
+ && mkdir -p "$payload/harness/bin" \
  && for bin in claude-agent-acp codex-acp; do \
-      printf '#!/bin/sh\nexec %s %s "$@"\n' "$node" "$(readlink -f /opt/harness/bin/$bin)" > /usr/local/bin/$bin \
-      && chmod 755 /usr/local/bin/$bin; \
+      ln -s "../lib/node_modules/.bin/$bin" "$payload/harness/bin/$bin" || exit; \
     done
-COPY --from=build /matarunner /usr/local/bin/matarunner
+
+FROM harness AS image
+COPY --from=payload /opt/matara/v1 /opt/matara/v1
+COPY --chmod=755 docker/adapter /opt/matara/v1/bin/claude-agent-acp
+COPY --chmod=755 docker/adapter /opt/matara/v1/bin/codex-acp
+COPY --from=build /matarunner /opt/matara/v1/bin/matarunner
+ENV MATARUNNER_CLAUDE_CODE_COMMAND=/opt/matara/v1/bin/claude-agent-acp \
+    MATARUNNER_CODEX_COMMAND=/opt/matara/v1/bin/codex-acp
 USER 1000:1000
-ENTRYPOINT ["/usr/local/bin/matarunner"]
+ENTRYPOINT ["/opt/matara/v1/bin/matarunner"]
