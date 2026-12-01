@@ -38,7 +38,7 @@ pub const CHILD: &str = "01900000-0000-7000-8000-0000000000c1";
 pub const CUSTOMER: &str = "omega";
 pub const REJECTION: &str = "Say it in full";
 pub const AMENDMENT: &str = "Plan only the launch day";
-const TOKEN: &str = "matara-test-token";
+pub const TOKEN: &str = "matara-test-token";
 pub const FILE_DIGEST: &str = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
 pub const STATION: &str = "st-1";
 

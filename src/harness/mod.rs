@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     config::{Config, RUNNER_TOKEN, Secret},
-    matara::Profile,
+    matara::{McpServers, Profile},
     skills::Installed,
     spend::Spend,
 };
@@ -54,7 +54,7 @@ pub fn for_profile(
     config: &Config,
     skills: &Installed,
     work_item_id: &str,
-    mcp_url: &str,
+    mcp_servers: &McpServers,
 ) -> Result<Harness, String> {
     let settings = &profile.harness_settings;
     let mut harness = match profile.harness.as_str() {
@@ -66,14 +66,14 @@ pub fn for_profile(
             &skills.dir,
         ),
         codex::NAME => {
-            let settings = codex::Settings::parse(settings)?;
+            let settings = codex::Settings::parse(settings, mcp_servers)?;
             codex::harness(
                 &config.codex,
                 config.model_proxy.as_ref(),
                 &settings,
                 &config.home.join("codex").join(work_item_id),
                 &skills.dir,
-                mcp_url,
+                mcp_servers,
             )
         }
         remote_acp::NAME => {

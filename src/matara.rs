@@ -1,9 +1,9 @@
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 
-use crate::config::Secret;
+use crate::{config::Secret, prompt::TOOLS_SERVER};
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,29 @@ pub struct Station {
     pub job: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServer>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct McpServer {
+    pub name: String,
+}
+
+/// Item-bound endpoints at the configured Matara origin.
+pub struct McpServers {
+    pub matara: String,
+    pub external: BTreeMap<String, String>,
+}
+
+impl McpServers {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        std::iter::once((TOOLS_SERVER, self.matara.as_str())).chain(
+            self.external
+                .iter()
+                .map(|(name, url)| (name.as_str(), url.as_str())),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -387,6 +410,22 @@ impl Matara {
 
     pub fn mcp_url(&self) -> String {
         format!("{}/work_items/{}/mcp", self.root, self.item)
+    }
+
+    pub fn mcp_servers(&self, station: &Station) -> Result<McpServers, String> {
+        let matara = self.mcp_url();
+        let mut external = BTreeMap::new();
+        for server in &station.mcp_servers {
+            let name = segment(&server.name)
+                .map_err(|_| "Matara sent a Station mcp_servers entry with an invalid name")?;
+            if name == TOOLS_SERVER || external.contains_key(name) {
+                return Err(format!(
+                    "Matara sent a reserved or duplicate Station MCP name: {name}"
+                ));
+            }
+            external.insert(name.to_owned(), format!("{matara}/{name}"));
+        }
+        Ok(McpServers { matara, external })
     }
 
     pub fn http(&self) -> reqwest::Client {

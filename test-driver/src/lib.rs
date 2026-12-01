@@ -144,6 +144,7 @@ fn driver(options: Options, record: Record) -> Arc<Driver> {
 pub async fn serve_stdio(options: Options, record: Record) -> Result<(), String> {
     use agent_client_protocol::ConnectTo;
     record.push(json!({"event": "environment", "vars": {
+        "MATARUNNER_RUNNER_TOKEN": std::env::var("MATARUNNER_RUNNER_TOKEN").ok().map(|_| "set"),
         "CLAUDE_CONFIG_DIR": std::env::var("CLAUDE_CONFIG_DIR").ok(),
         "ANTHROPIC_BASE_URL": std::env::var("ANTHROPIC_BASE_URL").ok(),
         "ANTHROPIC_AUTH_TOKEN": std::env::var("ANTHROPIC_AUTH_TOKEN").ok().map(|_| "set"),
@@ -313,7 +314,18 @@ impl Driver {
                     tools = Some(a.server_id.clone());
                 }
                 McpServer::Http(h) => {
-                    servers.push(json!({"type": "http", "name": h.name, "url": h.url}))
+                    let bearer = std::env::var("MATARUNNER_RUNNER_TOKEN")
+                        .ok()
+                        .map(|token| format!("Bearer {token}"));
+                    let headers = h.headers.iter().map(|header| {
+                        json!({
+                            "name": header.name,
+                            "matches_runner_bearer": bearer.as_deref() == Some(header.value.as_str()),
+                        })
+                    }).collect::<Vec<_>>();
+                    servers.push(
+                        json!({"type": "http", "name": h.name, "url": h.url, "headers": headers}),
+                    );
                 }
                 _ => servers.push(json!({"type": "other"})),
             }

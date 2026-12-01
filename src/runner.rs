@@ -257,13 +257,8 @@ async fn work_on(
             assignment.work_item_id, assignment.station.name
         )
     })?;
-    let harness = harness::for_profile(
-        &profile,
-        &config,
-        &installed,
-        &work_item_id,
-        &matara.mcp_url(),
-    )?;
+    let mcp_servers = matara.mcp_servers(&assignment.station)?;
+    let harness = harness::for_profile(&profile, &config, &installed, &work_item_id, &mcp_servers)?;
     let has = if harness.takes_skills {
         installed.names.clone()
     } else {
@@ -300,6 +295,7 @@ async fn work_on(
     let session = Session {
         harness: name,
         runner_token: config.runner_token.clone(),
+        mcp_servers,
         authenticate,
         session_options,
         session_meta,
@@ -408,6 +404,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(10);
 struct Session {
     harness: &'static str,
     runner_token: Secret,
+    mcp_servers: matara::McpServers,
     authenticate: Option<&'static str>,
     session_options: Vec<(&'static str, &'static str)>,
     session_meta: Option<serde_json::Map<String, serde_json::Value>>,
@@ -530,14 +527,20 @@ impl Session {
             req = req.system_prompt(SystemPrompt::new(vec![text(self.system.clone())]));
         }
         if matches!(self.tools, Tools::ClaudeHttp) {
-            req = req.mcp_servers(vec![McpServerDecl::Http(
-                McpServerHttp::new(prompt::TOOLS_SERVER, self.matara.mcp_url()).headers(vec![
-                    HttpHeader::new(
-                        "Authorization",
-                        format!("Bearer {}", self.runner_token.expose()),
-                    ),
-                ]),
-            )]);
+            let bearer = HttpHeader::new(
+                "Authorization",
+                format!("Bearer {}", self.runner_token.expose()),
+            );
+            req = req.mcp_servers(
+                self.mcp_servers
+                    .iter()
+                    .map(|(name, url)| {
+                        McpServerDecl::Http(
+                            McpServerHttp::new(name, url).headers(vec![bearer.clone()]),
+                        )
+                    })
+                    .collect(),
+            );
         }
         let local = !matches!(self.tools, Tools::OverAcp);
         let can_resume = local
