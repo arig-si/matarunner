@@ -4,6 +4,8 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - Local harnesses get the Station's MCP servers, reached through Matara. (#2)
