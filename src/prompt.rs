@@ -153,6 +153,7 @@ mod tests {
                 title: Some("Lead".into()),
                 job: Some("Plans the work".into()),
                 prompt: Some("Be brief.".into()),
+                mcp_servers: vec![],
             },
             profile: None,
             stations: vec![Target {

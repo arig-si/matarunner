@@ -103,20 +103,22 @@ The runner uploads JSON bodies with `turn`, optional `attempt`, `file`, `from` a
 
 ## Harnesses
 
-| Harness | Reached by | Work item tools | System prompt | Spend |
+| Harness | Reached by | MCP access | System prompt | Spend |
 |---|---|---|---|---|
-| `claude-code` | spawns `claude-agent-acp` (npm `@agentclientprotocol/claude-agent-acp`) over stdio | MCP over HTTP, Matara `/work_items/{id}/mcp` | `systemPrompt`, required | the difference of the cumulative USD in `usage_update.cost` |
-| `codex` | spawns `codex-acp` (npm `@agentclientprotocol/codex-acp`) over stdio, with the model proxy as its model provider | MCP over HTTP, Matara `/work_items/{id}/mcp` | `systemPrompt`, required | the turn's tokens (`usage` on the prompt response) priced from `MATARUNNER_CODEX_PRICES`, reported as an estimate |
+| `claude-code` | spawns `claude-agent-acp` (npm `@agentclientprotocol/claude-agent-acp`) over stdio | MCP over HTTP, with `matara` and one entry per declared Station server | `systemPrompt`, required | the difference of the cumulative USD in `usage_update.cost` |
+| `codex` | spawns `codex-acp` (npm `@agentclientprotocol/codex-acp`) over stdio, with the model proxy as its model provider | MCP over HTTP, with `matara` and one entry per declared Station server | `systemPrompt`, required | the turn's tokens (`usage` on the prompt response) priced from `MATARUNNER_CODEX_PRICES`, reported as an estimate |
 | `remote-acp` | dials an ACP agent over ACP's Streamable HTTP or WebSocket transport, presenting a secret as `Authorization: Bearer` | MCP over ACP (`mcp/message`), relayed over an authenticated Matara MCP session; the agent must declare `mcpCapabilities.acp` | `systemPrompt` when the agent declares it, else the first block of the first turn | whatever the agent reports: cumulative cost in `usage_update`, tokens on the prompt response; $0 when it reports nothing |
 
-Codex references the bearer environment variable in its MCP configuration, including for file-based bootstrap. Claude Code receives the actual bearer in the private stdio ACP `session/new` HTTP server declaration and runs with `MCP_PROTOCOL_NEGOTIATION=legacy`. The `remote-acp` relay negotiates an authenticated upstream MCP session at `2025-11-25`, stripping downstream `params._meta` keys `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` from forwarded requests.
+Both local harnesses receive the built-in `matara` server at `/work_items/{id}/mcp` and a separate entry for each Station-declared server under its declared name at `/work_items/{id}/mcp/{name}`. All these endpoints are on the Matara origin and use the Work Item bearer. Codex references the bearer environment variable in its MCP configuration, including for file-based bootstrap. Claude Code receives the bearer in each HTTP server declaration over private stdio ACP on session creation and resume, and runs with `MCP_PROTOCOL_NEGOTIATION=legacy`.
+
+The `remote-acp` relay exposes the built-in Matara server and negotiates an authenticated upstream MCP session at `2025-11-25`, stripping downstream `params._meta` keys `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` from forwarded requests.
 
 The runner configures its spawned harnesses' Git environment to send the bearer only to the configured Matara origin, with redirects disabled for that origin. A remote ACP host runs its own shell commands and manages its own Git environment.
 
 `harness_settings` by harness:
 
 - `claude_code` (also `claude-code`): `{mode, settings_json, subagents}`. The mode defaults to `bypassPermissions`. Set it to `default`, `acceptEdits`, `plan` or `auto` to use the corresponding native mode. `settings_json` (default `{}`) is written to `$CLAUDE_CONFIG_DIR/settings.json`, Claude Code's user settings, with `CLAUDE_CONFIG_DIR` set to `<MATARUNNER_HOME>/claude`; it may not set `apiKeyHelper` or an `env` entry for `ANTHROPIC_*` or `CLAUDE_CONFIG_DIR`. `subagents: false` (default `true`) passes `disallowedTools: ["Agent", "Task"]` in `_meta.claudeCode.options` of `session/new`. The Station's Skills are `$CLAUDE_CONFIG_DIR/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
-- `codex` accepts `mode`, `fast` and `mcp_servers`. Mode defaults to `agent-full-access`. Use `permission-profile:container` for native on-request approvals with a human reviewer and root write and network access within the container. The other modes are `agent`, `read-only` and `workspace-write`. The last two can require sandbox capabilities unavailable in the runner container. The boolean `fast` defaults to false. When enabled, it selects the model's fast variant and prices turns using the `<model>:fast` entry. The session fails if the adapter offers no fast mode for the model. Codex reads the Station's Skills from `$CODEX_HOME/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
+- `codex` accepts `mode`, `fast` and `mcp_approvals`. Mode defaults to `agent-full-access`. Use `permission-profile:container` for native on-request approvals with a human reviewer and root write and network access within the container. The other modes are `agent`, `read-only` and `workspace-write`. The last two can require sandbox capabilities unavailable in the runner container. The boolean `fast` defaults to false. When enabled, it selects the model's fast variant and prices turns using the `<model>:fast` entry. The session fails if the adapter offers no fast mode for the model. Codex reads the Station's Skills from `$CODEX_HOME/skills`, a symlink to `<MATARUNNER_HOME>/skills`.
 - `remote-acp` accepts empty settings (`{}`). The remote agent configures what it asks about. Matara carries its standard ACP allow-once and reject choices. The runner skips local Skill loading in the remote harness and warns if the Station has assigned Skills.
 
 Each harness is a small adapter in `src/harness/`: how to reach it, which credentials it gets, whether it authenticates, how it takes the tools and the system prompt, and how its spend is counted. The runner in `src/runner.rs` only reads those choices.
@@ -150,25 +152,37 @@ The default local modes let ordinary calls run unattended. Claude Code can still
 ask for a safety check, explicit ask rule, or mandatory interaction that bypasses
 its normal mode.
 
-The runner configures its own Matara MCP server for native approval in every
-local harness mode. Other servers follow the harness's native permission rules.
+The `crm` example declares an HTTP MCP server on a Station in the Floor definition.
 
-This Claude Code profile uses native Manual mode. Register the business MCP
-server through Claude Code or the ACP session.
-
-```json
-{
-  "mode": "default"
-}
+```yaml
+mcp_servers:
+  - name: crm
+    url: http://host.docker.internal:8787/mcp
+    headers:
+      Authorization: { secret: crm-token }
+      X-Tenant: acme
 ```
 
-The runner adds `mcp__matara__*` to Claude Code's allow rules. Explicit Floor
-ask or deny rules covering Matara tools retain native precedence.
+Set the Floor secret `crm-token` to the full header value, such as
+`Bearer abc…`. Matara keeps the upstream URL, headers and secret. Claude Code
+and Codex each receive a separate server named `crm` at Matara's
+`/work_items/{id}/mcp/crm`, authenticated with the Work Item bearer. Claude Code
+receives the HTTP declaration on ACP session creation and resume. Codex reads
+the URL and a bearer environment variable reference from its item TOML.
+
+A Station with a `remote-acp` Profile cannot declare MCP servers. Matara
+rejects that Floor definition at load time. Local command (stdio) servers and
+browser-based OAuth are outside the supported configuration.
+
+Each local harness mode includes the built-in Matara MCP server. Declared
+servers follow the harness's native approval rules. The runner adds
+`mcp__matara__*` to Claude Code's allow rules. Explicit native ask or deny
+rules retain precedence.
 
 Claude Code can offer `allow-once` and `reject` on ordinary tool requests. For
 ordinary MCP tools, `allow-with-updates` can add an exact-tool rule to
 settings private to the Work Item. An explicit ask such as
-`"ask": ["mcp__business__record"]` in `permissions` leaves one-shot choices.
+`"ask": ["mcp__crm__record"]` in `permissions` leaves one-shot choices.
 Claude can also offer session-only read rules and item-local rules for a
 WebFetch domain, a sandbox network host, or an exact Skill. The ACP file-write
 option can bundle a mode change or directory access, so it has no Work Item
@@ -193,31 +207,28 @@ rules, or a mode change. Entering and exiting plan mode both offer allow once
 and reject. Allowing exit switches to manual approval mode. Rejecting exit
 ends the current Claude turn and leaves plan mode in place.
 
-For Codex, this profile uses native annotation-driven approvals for a business
-server.
+For Codex, this Profile's `harness_settings` use annotation-driven approval
+for the declared `crm` server and set its `record` tool to prompt.
 
 ```json
 {
   "mode": "permission-profile:container",
-  "mcp_servers": {
-    "business": {
-      "url": "http://127.0.0.1:17631/mcp",
-      "default_tools_approval_mode": "auto"
+  "mcp_approvals": {
+    "crm": {
+      "default_tools_approval_mode": "auto",
+      "tools": {"record": {"approval_mode": "prompt"}}
     }
   }
 }
 ```
 
-Custom Codex servers take an HTTP(S) `url` or a stdio `command` with optional
-`args`. The runner sets the Matara server's URL and bearer and defaults its
-approval mode to `approve`. Explicit Floor server-level and per-tool choices
-retain native precedence. On custom servers, `default_tools_approval_mode`
-sets the default. For example,
-`"tools": {"record": {"approval_mode": "prompt"}}` overrides that default
-for `record`. Both fields take `auto`, `writes`, `prompt` or `approve`.
-Codex's `auto` uses the tool annotations. Its `writes` asks for tools
-without a read-only hint, `prompt` asks for every call and `approve` skips
-an ordinary prompt.
+Keys in `mcp_approvals` must match external servers declared on the Station.
+Both approval fields take `auto`, `writes`, `prompt` or `approve`. Codex's
+`auto` uses the tool annotations. Its `writes` asks for tools without a
+read-only hint, `prompt` asks for every call and `approve` skips an ordinary
+prompt. A server with no approval settings uses Codex's native defaults.
+The built-in `matara` server uses `approve` in every Codex mode and accepts
+no overrides.
 
 Codex MCP maps `allow_once`, `cancel`, and, when offered, `allow_session`
 to Matara's allow once, reject, and allow for this Work Item. The approval

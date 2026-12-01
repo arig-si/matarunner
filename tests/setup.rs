@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use support::{ITEM, STATION, agent_json, driver, exit, home, log, spawn, start_as};
+use support::{ITEM, STATION, TOKEN, agent_json, driver, exit, home, log, spawn, start_as, until};
 use test_driver::Options;
 
 const SECRET: &str = "driver-secret-5b1c";
@@ -289,6 +289,7 @@ fn recorded(path: &Path, kind: &str) -> Vec<Value> {
 async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
     let mut a = agent_json("answer: done");
+    a["station"]["mcp_servers"] = json!([{"name": "crm"}]);
     a["profile"] = json!({
         "name": "claude", "harness": "claude_code", "model": "model-x", "effort": null,
         "harness_settings": {"settings_json": {"model": "model-x", "permissions": {"deny": ["WebFetch"]}}, "subagents": false},
@@ -355,7 +356,14 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
         session["meta"],
         json!({"claudeCode": {"options": {"disallowedTools": ["Agent", "Task"]}}})
     );
-    assert_eq!(session["mcp_servers"][0]["type"], "http");
+    let bearer = json!([{"name": "Authorization", "matches_runner_bearer": true}]);
+    assert_eq!(
+        session["mcp_servers"],
+        json!([
+            {"type": "http", "name": "matara", "url": format!("{floor_url}/work_items/{ITEM}/mcp"), "headers": bearer},
+            {"type": "http", "name": "crm", "url": format!("{floor_url}/work_items/{ITEM}/mcp/crm"), "headers": bearer}
+        ])
+    );
     let prompts = recorded(&record, "prompt");
     assert_eq!(
         prompts[0]["text"],
@@ -369,6 +377,78 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
         !log.contains("proxy-key-1"),
         "the proxy key leaked into the log"
     );
+}
+
+#[tokio::test]
+async fn gives_codex_declared_mcp_servers_in_its_item_config() {
+    let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
+    let mut a = agent_json("answer: done");
+    a["station"]["mcp_servers"] = json!([{"name": "crm"}, {"name": "inventory"}]);
+    a["profile"] = json!({
+        "name": "codex", "harness": "codex", "model": "model-x",
+        "harness_settings": {
+            "mode": "permission-profile:container",
+            "mcp_approvals": {
+                "crm": {
+                    "default_tools_approval_mode": "writes",
+                    "tools": {"lookup.record": {"approval_mode": "prompt"}}
+                }
+            }
+        }
+    });
+    let (fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
+    let home = home();
+    let record = home.join("driver.jsonl");
+    let child = spawn(
+        &floor_url,
+        "http://unused.invalid",
+        SECRET,
+        &[
+            ("MATARUNNER_HOME", home.to_str().unwrap()),
+            ("MATARUNNER_CODEX_COMMAND", bin.to_str().unwrap()),
+            ("MATARUNNER_MODEL_PROXY_URL", "http://proxy.invalid"),
+            ("MATARUNNER_MODEL_PROXY_KEY", "proxy-key-1"),
+            ("TEST_DRIVER_RECORD", record.to_str().unwrap()),
+            ("TEST_DRIVER_STDIO", "1"),
+        ],
+        &[],
+    );
+    until("Codex received its session", || {
+        !recorded(&record, "turn_end").is_empty()
+    })
+    .await;
+    fake.accept();
+    let out = exit(child, Duration::from_secs(30)).await;
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(recorded(&record, "session")[0]["mcp_servers"], json!([]));
+    assert_eq!(
+        recorded(&record, "environment")[0]["vars"]["MATARUNNER_RUNNER_TOKEN"],
+        "set"
+    );
+
+    let config =
+        std::fs::read_to_string(home.join("codex").join(ITEM).join("config.toml")).unwrap();
+    let base = format!("{floor_url}/work_items/{ITEM}/mcp");
+    for (name, url, mode) in [
+        ("matara", base.clone(), Some("approve")),
+        ("crm", format!("{base}/crm"), Some("writes")),
+        ("inventory", format!("{base}/inventory"), None),
+    ] {
+        let header = format!("[mcp_servers.\"{name}\"]\n");
+        let (_, entries) = config.split_once(&header).expect("missing MCP server");
+        let entries = entries.split("\n[").next().unwrap();
+        let mut expected =
+            format!("bearer_token_env_var = \"MATARUNNER_RUNNER_TOKEN\"\nurl = \"{url}\"");
+        if let Some(mode) = mode {
+            expected.push_str(&format!("\ndefault_tools_approval_mode = \"{mode}\""));
+        }
+        assert_eq!(entries.trim(), expected);
+    }
+    assert!(
+        config
+            .contains("[mcp_servers.\"crm\".tools.\"lookup.record\"]\napproval_mode = \"prompt\"")
+    );
+    assert!(!config.contains(TOKEN));
 }
 
 #[tokio::test]
