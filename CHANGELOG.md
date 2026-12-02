@@ -6,7 +6,7 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ### Changed
 
-- Station prompts call a question or direction sent with `ask` an Ask.
+- Station prompts call a question or direction sent with `ask` an Ask. (#12)
 
 ## [0.3.0] - 2026-12-01
 
