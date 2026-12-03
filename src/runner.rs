@@ -1176,12 +1176,13 @@ impl Session {
     }
 
     async fn read_assignment(&mut self, backoff: bool) -> Result<Option<Assignment>, String> {
-        self.wakes.mark_unchanged();
         // Checking for cancellation must leave other wakes unread on the gate's receiver.
         let mut wakes = self.wakes.clone();
         let read = async {
             let mut attempt = 0;
             loop {
+                // Only wakes during this GET can invalidate its answer.
+                self.wakes.mark_unchanged();
                 match self.matara.agent().await {
                     Err(e) if backoff => {
                         tracing::warn!(error = %e, attempt, "cannot read the Work Item; retrying");
