@@ -437,6 +437,167 @@ async fn tells_matara_again_after_a_wake_that_leads_to_no_turn() {
     assert_eq!(fake.parked(), [1, 1], "{log}");
 }
 
+async fn start_parked_runner(
+    poll_seconds: &str,
+) -> (support::Fake, test_driver::Record, tokio::process::Child) {
+    let (fake, floor_url) = start("answer: done").await;
+    let (record, remote_url) = driver(Options::new(SECRET)).await;
+    let child = spawn_runner_with(
+        &floor_url,
+        &remote_url,
+        SECRET,
+        &[("MATARUNNER_POLL_SECONDS", poll_seconds)],
+    );
+    until(
+        "the first turn is parked and the SSE baseline was sent",
+        || !fake.parked().is_empty() && fake.floor.lock().unwrap().wake_baseline_sent,
+    )
+    .await;
+    (fake, record, child)
+}
+
+async fn repark_without_prompt(
+    fake: &support::Fake,
+    record: &test_driver::Record,
+    parks: usize,
+    after: &str,
+) {
+    until(after, || {
+        fake.parked().len() >= parks || record.of("prompt").len() > 1
+    })
+    .await;
+    let prompts = record.of("prompt");
+    assert_eq!(prompts.len(), 1, "{after}: unexpected prompts: {prompts:?}");
+}
+
+#[tokio::test]
+async fn reparks_after_each_paused_inbox_wake_and_takes_one_turn_when_resumed() {
+    let (fake, record, child) = start_parked_runner("300").await;
+    fake.set_state("paused");
+    repark_without_prompt(&fake, &record, 2, "parking after the pause state wake").await;
+
+    fake.arrive("First entry during pause");
+    repark_without_prompt(
+        &fake,
+        &record,
+        3,
+        "parking with one pending entry while paused",
+    )
+    .await;
+    fake.arrive("Second entry during pause");
+    repark_without_prompt(
+        &fake,
+        &record,
+        4,
+        "parking with two pending entries while paused",
+    )
+    .await;
+
+    // Leave both entries pending. The change of state is the only wake on resume.
+    fake.set_state("in_work");
+    until("parking after the resumed turn", || {
+        fake.parked().contains(&2)
+    })
+    .await;
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(fake.parked(), [1, 1, 1, 1, 2], "{log}");
+    assert!(
+        !log.contains("no wake; reading the Work Item again"),
+        "{log}"
+    );
+    let mut remaining = log.as_str();
+    for checkpoint in [
+        "woken: something new in the inbox pending=1",
+        "waiting for something new in the inbox state=paused",
+        "woken: something new in the inbox pending=2",
+        "waiting for something new in the inbox state=paused",
+        "woken: the Work Item changed state state=in_work",
+        "turn started turn=2",
+    ] {
+        remaining = remaining.split_once(checkpoint).expect(&log).1;
+    }
+    let prompts = record.of("prompt");
+    assert_eq!(prompts.len(), 2, "{log}");
+    let wake = prompts[1]["text"][0].as_str().unwrap();
+    assert!(
+        wake.contains("inbox") && wake.contains("2 pending"),
+        "{wake}"
+    );
+}
+
+#[tokio::test]
+async fn reparks_without_an_inbox_turn_when_resumed_with_nothing_pending() {
+    let (fake, record, child) = start_parked_runner("300").await;
+    fake.set_state("paused");
+    repark_without_prompt(&fake, &record, 2, "parking after the pause state wake").await;
+    fake.set_state("in_work");
+    repark_without_prompt(
+        &fake,
+        &record,
+        3,
+        "parking after the empty resume state wake",
+    )
+    .await;
+
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(fake.parked(), [1, 1, 1], "{log}");
+    assert_eq!(record.of("prompt").len(), 1, "{log}");
+    assert!(
+        log.contains("woken: the Work Item changed state state=in_work"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("no wake; reading the Work Item again"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn reparks_when_a_poll_finds_a_paused_item_with_pending_inbox() {
+    let (fake, record, child) = start_parked_runner("1").await;
+    let parks_before = {
+        // Change the REST response without notifying the SSE stream.
+        let mut floor = fake.floor.lock().unwrap();
+        floor.state = "paused".into();
+        floor.inbox.push("Entry found by a poll".into());
+        floor.parked.len()
+    };
+    // One poll could already have read the Work Item before the change.
+    repark_without_prompt(
+        &fake,
+        &record,
+        parks_before + 2,
+        "parking on a paused poll with pending entries",
+    )
+    .await;
+
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(record.of("prompt").len(), 1, "{log}");
+    assert!(
+        log.contains("no wake; reading the Work Item again"),
+        "{log}"
+    );
+    assert!(
+        log.contains("waiting for something new in the inbox state=paused"),
+        "{log}"
+    );
+    assert!(!log.contains("woken: something new in the inbox"), "{log}");
+    assert!(!log.contains("woken: the Work Item changed state"), "{log}");
+    assert!(
+        log.contains("the Work Item is Accepted; done state=accepted pending=1"),
+        "{log}"
+    );
+}
+
 #[tokio::test]
 async fn goes_on_when_matara_refuses_the_parked_call() {
     let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;

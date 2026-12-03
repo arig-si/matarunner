@@ -88,6 +88,8 @@ pub struct Floor {
     pub agent_down_while_waiting: bool,
     /// The wake streams open now.
     pub wake_open: usize,
+    /// Whether a wake stream has emitted its initial state.
+    pub wake_baseline_sent: bool,
     /// How many times `/agent` was read.
     pub agent_reads: usize,
     /// Each heartbeat that arrived, answered or not.
@@ -258,8 +260,8 @@ impl Fake {
         self.wake.send_modify(|n| *n += 1);
     }
 
-    fn arrive(&self, entry: String) {
-        self.floor.lock().unwrap().inbox.push(entry);
+    pub fn arrive(&self, entry: impl Into<String>) {
+        self.floor.lock().unwrap().inbox.push(entry.into());
         self.wake.send_modify(|n| *n += 1);
     }
 }
@@ -536,7 +538,7 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
         })
         .flat_map(move |_| {
             let _ = &link;
-            let floor = fake.floor.lock().unwrap();
+            let mut floor = fake.floor.lock().unwrap();
             let (state, pending) = (floor.state.clone(), floor.inbox.len());
             let mut frames = Vec::new();
             let mut emit = |name, data: Value| {
@@ -549,6 +551,7 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
             } else {
                 if last.0.as_ref() != Some(&state) {
                     emit("state".into(), json!({"state": state}));
+                    floor.wake_baseline_sent |= last.0.is_none();
                 }
                 if last.1 != pending && pending > 0 {
                     emit("inbox".into(), json!({"pending": pending}));
