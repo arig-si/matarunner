@@ -8,6 +8,10 @@ use support::{
     spawn_runner_with, start, start_with, until,
 };
 use test_driver::Options;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::oneshot,
+};
 
 const SECRET: &str = "driver-secret-7f3a";
 const DELEGATE: &str =
@@ -566,6 +570,45 @@ async fn reparks_when_a_poll_finds_a_paused_item_with_pending_inbox() {
 }
 
 #[tokio::test]
+async fn rereads_a_runnable_snapshot_when_a_pause_wake_arrives_during_the_read() {
+    let (fake, record, mut child) = start_parked_runner(WAKE_TEST_POLL_SECONDS).await;
+    let (captured, reading) = oneshot::channel();
+    let (release, reply) = oneshot::channel();
+    fake.floor.lock().unwrap().hold_agent_read = Some((captured, reply));
+    fake.arrive("Entry in the runnable snapshot");
+    tokio::time::timeout(Duration::from_secs(10), reading)
+        .await
+        .expect("the runner did not read the runnable assignment")
+        .unwrap();
+
+    // The server emits the state event before the inbox event. By the time the
+    // runner logs the second inbox event, it has already delivered the pause wake.
+    fake.floor.lock().unwrap().state = "paused".into();
+    fake.arrive("Entry sent with the pause wake");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = stderr.next_line().await.unwrap() {
+            if line.contains("woken: something new in the inbox") && line.contains("pending=2") {
+                return;
+            }
+        }
+        panic!("the runner exited before it received the second inbox event");
+    })
+    .await
+    .expect("the runner did not receive the second inbox event");
+    child.stderr = Some(stderr.into_inner().into_inner());
+    let stale_read = fake.floor.lock().unwrap().agent_reads;
+    release.send(()).unwrap();
+
+    repark_without_prompt(&fake, &record, 2, "rechecking the stale runnable read").await;
+    assert!(fake.floor.lock().unwrap().agent_reads > stale_read);
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(record.of("prompt").len(), 1);
+}
+
+#[tokio::test]
 async fn goes_on_when_matara_refuses_the_parked_call() {
     let (fake, floor_url) = start_with(DELEGATE, Duration::from_millis(800)).await;
     {
@@ -910,9 +953,8 @@ async fn presents_its_secret_and_fails_with_a_wrong_one() {
     );
 }
 
-fn with_inputs(request: &str, state: &str) -> Value {
+fn with_inputs(request: &str) -> Value {
     let mut a = support::agent_json(request);
-    a["state"] = json!(state);
     a["attachments"] = json!([
         {"label": "Spec", "size": 2, "sha256": support::FILE_DIGEST, "url": format!("/rest/v1/items/{ITEM}/attachments/{}", support::FILE_DIGEST)},
         {"label": "Docs", "size": null, "url": "https://example.com/docs"}
@@ -920,13 +962,64 @@ fn with_inputs(request: &str, state: &str) -> Value {
     a
 }
 
+fn assert_localized_spec(prompt: &str) {
+    let prefix = format!("- Spec (2 bytes, sha256 {}): ", support::FILE_DIGEST);
+    let path = prompt
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("attachment missing from prompt: {prompt}"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "hi");
+}
+
+#[tokio::test]
+async fn parks_fresh_startup_until_handoff_then_prompts_with_the_current_request_and_file() {
+    let (fake, floor_url) =
+        support::start_as(with_inputs("answer: stale"), Duration::from_millis(100)).await;
+    {
+        let mut floor = fake.floor.lock().unwrap();
+        floor.state = "paused".into();
+        floor.accept_on_return = true;
+    }
+    let (record, remote_url) = driver(Options::new(SECRET)).await;
+    let child = spawn_runner_with(
+        &floor_url,
+        &remote_url,
+        SECRET,
+        &[("MATARUNNER_POLL_SECONDS", WAKE_TEST_POLL_SECONDS)],
+    );
+    until("paused startup parks or sends a prompt", || {
+        !record.of("prompt").is_empty()
+            || (!fake.parked().is_empty() && fake.floor.lock().unwrap().wake_baseline_sent)
+    })
+    .await;
+    let prompts = record.of("prompt");
+    assert!(
+        prompts.is_empty(),
+        "prompt during paused startup: {prompts:?}"
+    );
+    assert!(fake.usage().is_empty());
+    assert!(!fake.statuses().iter().any(|s| s == "working"));
+
+    fake.floor.lock().unwrap().request = "answer: updated".into();
+    fake.set_state("in_handoff");
+    let out = exit(child, Duration::from_secs(10)).await;
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(fake.usage().len(), 1);
+    let prompts = record.of("prompt");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let prompt = prompts[0]["text"][0].as_str().unwrap();
+    assert!(
+        prompt.starts_with(&format!("You have a new work item in handoff: {ITEM}.")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("\nRequest:\nanswer: updated\n"), "{prompt}");
+    assert_localized_spec(prompt);
+}
+
 #[tokio::test]
 async fn lists_the_inputs_in_the_first_turn_of_an_item_in_work() {
-    let (fake, floor_url) = support::start_as(
-        with_inputs("answer: done", "in_work"),
-        Duration::from_millis(100),
-    )
-    .await;
+    let (fake, floor_url) =
+        support::start_as(with_inputs("answer: done"), Duration::from_millis(100)).await;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
     let child = spawn_runner(&floor_url, &remote_url, SECRET);
     until("the first turn is filed", || fake.usage().len() == 1).await;
@@ -941,12 +1034,7 @@ async fn lists_the_inputs_in_the_first_turn_of_an_item_in_work() {
         first.starts_with("answer: done\n\nInputs attached to this item"),
         "{first}"
     );
-    let prefix = format!("- Spec (2 bytes, sha256 {}): ", support::FILE_DIGEST);
-    let path = first
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "hi");
+    assert_localized_spec(&first);
     assert!(
         first.contains("- Docs: https://example.com/docs"),
         "{first}"
@@ -1363,15 +1451,77 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
         SECRET,
         &[("MATARUNNER_POLL_SECONDS", "1")],
     );
-    let out = exit(child, Duration::from_secs(40)).await;
+    until("the model limit is reported and a read fails", || {
+        fake.statuses().iter().any(|status| status == "waiting")
+            && !fake.floor.lock().unwrap().refused_agent_reads.is_empty()
+    })
+    .await;
+    // The deadline was set before the Waiting report. The runner adds a second
+    // to the advertised 3s reset. Require two further 502s after that full interval.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let refused = fake.floor.lock().unwrap().refused_agent_reads.len();
+    until(
+        "two reads fail after the retry is due or the retry starts",
+        || {
+            record.of("prompt").len() > 1
+                || fake.floor.lock().unwrap().refused_agent_reads.len() >= refused + 2
+        },
+    )
+    .await;
+    let prompts = record.of("prompt");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "retry dispatched during the 502 outage: {prompts:?}"
+    );
+    assert_eq!(fake.usage().len(), 1);
+
+    {
+        let mut floor = fake.floor.lock().unwrap();
+        let failed = &floor.refused_agent_reads;
+        assert!(
+            failed[refused + 1] - failed[refused] >= Duration::from_millis(500),
+            "due retry must wait between failed reads"
+        );
+        let reports = &floor.sessions;
+        assert_eq!(reports[0]["status"], "working", "{reports:?}");
+        assert_eq!(reports[1]["status"], "waiting", "{reports:?}");
+        assert!(reports[1..].iter().all(|r| r == &reports[1]), "{reports:?}");
+        assert!(
+            floor.parked.is_empty(),
+            "still waiting on a readable assignment"
+        );
+        // Restore reads as paused. Let the next poll discover recovery.
+        floor.state = "paused".into();
+        floor.agent_down_while_waiting = false;
+    }
+    repark_without_prompt(
+        &fake,
+        &record,
+        1,
+        "parking the due retry after reads recover as paused",
+    )
+    .await;
+    until("the due retry reports idle while paused", || {
+        fake.statuses().last().is_some_and(|s| s == "idle")
+    })
+    .await;
+    assert_eq!(record.of("prompt").len(), 1);
+    assert_eq!(fake.parked()[0], 1);
+    assert_eq!(fake.usage().len(), 1);
+
+    fake.set_state("in_work");
+    let out = exit(child, Duration::from_secs(10)).await;
     let log = log(&out);
     assert!(out.status.success(), "{log}");
-    assert!(
-        log.contains("while waiting: cannot read the Work Item"),
-        "{log}"
-    );
-    assert_eq!(record.of("prompt").len(), 2, "{log}");
-    assert_eq!(fake.statuses(), ["working", "waiting", "working"], "{log}");
+    let prompts = record.of("prompt");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[0]["text"], prompts[1]["text"], "{prompts:?}");
+    assert_eq!(prompts[0]["session"], prompts[1]["session"], "{prompts:?}");
+    assert_eq!(fake.usage().len(), 2, "{log}");
+    let mut statuses = fake.statuses();
+    statuses.dedup();
+    assert_eq!(statuses, ["working", "waiting", "idle", "working"], "{log}");
 }
 
 #[tokio::test]
