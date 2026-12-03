@@ -1,5 +1,7 @@
 mod approval;
 mod setup;
+#[cfg(test)]
+mod tests;
 
 use self::approval::Approvals;
 
@@ -523,10 +525,47 @@ impl Conversation {
     }
 }
 
-/// After a failed turn: send it again, or stop, the item being finished meanwhile.
-enum Again {
-    Retry,
-    Stop,
+/// The reason to take another turn, retained while the Work Item cannot run.
+enum TurnIntent {
+    First,
+    Interrupted,
+    Inbox,
+    Declined,
+    Retry {
+        blocks: Vec<ContentBlock>,
+        until: SystemTime,
+    },
+}
+
+impl TurnIntent {
+    fn start(saved: Option<&Conversation>, resumed: bool) -> Self {
+        match saved.filter(|_| resumed) {
+            Some(saved) if saved.unfinished => Self::Interrupted,
+            Some(_) => Self::Inbox,
+            None => Self::First,
+        }
+    }
+
+    fn after_success(stop: StopReason, declined: bool) -> Self {
+        if stop == StopReason::Cancelled && declined {
+            Self::Declined
+        } else {
+            Self::Inbox
+        }
+    }
+
+    fn retry(blocks: Vec<ContentBlock>, continued: bool, error: &str, until: SystemTime) -> Self {
+        let blocks = if continued {
+            vec![text(prompt::continue_after(&retry::first_line(error)))]
+        } else {
+            blocks
+        };
+        Self::Retry { blocks, until }
+    }
+
+    fn runnable(&self, state: &str, pending: u64) -> bool {
+        state != "paused" && (!matches!(self, Self::Inbox) || pending > 0)
+    }
 }
 
 /// How a wait ended.
@@ -672,14 +711,6 @@ impl Session {
         tracing::info!(transcript = %self.transcript.path().display(), "keeping the session's transcript");
         self.configure(cx, &session, options.unwrap_or_default())
             .await?;
-        self.wakes.mark_unchanged();
-        let mut assignment = self.matara.agent().await?;
-        if finished(&assignment) {
-            return Ok(());
-        }
-        // The item's inputs are fixed at creation. Keep the local paths from startup.
-        assignment.attachments = std::mem::take(&mut self.assignment.attachments);
-        self.assignment = assignment;
         let last_turn = self
             .transcript
             .last_turn()
@@ -691,16 +722,21 @@ impl Session {
             turn: last_turn,
             unfinished: false,
         };
-        let mut blocks = match saved.filter(|_| resumed) {
-            Some(saved) if saved.unfinished => vec![text(prompt::RESUME_INTERRUPTED)],
-            Some(_) => match self.next(cx).await? {
-                Some(t) => vec![text(t)],
-                None => return Ok(()),
-            },
-            None => self.first_prompt(in_session),
-        };
+        let mut intent = TurnIntent::start(saved.as_ref(), resumed);
         let mut tries = Tries::default();
         loop {
+            if !self.turn_ready(cx, &intent, turn == last_turn + 1).await? {
+                return Ok(());
+            }
+            let blocks = match intent {
+                TurnIntent::First => self.first_prompt(in_session),
+                TurnIntent::Interrupted => vec![text(prompt::RESUME_INTERRUPTED)],
+                TurnIntent::Inbox => vec![text(prompt::wake(self.assignment.pending))],
+                TurnIntent::Declined => vec![text(
+                    "A tool permission was declined. Continue the Work Item from where you stopped and leave that tool call declined.",
+                )],
+                TurnIntent::Retry { blocks, .. } => blocks,
+            };
             if can_resume {
                 conversation.turn = turn;
                 conversation.unfinished = true;
@@ -728,19 +764,18 @@ impl Session {
             }
             let stop = match stop? {
                 Ok(stop) => stop,
-                Err(e) => match self.after_failure(cx, &mut tries, turn, &e).await? {
-                    Again::Retry => {
-                        // What ran before the error stays in the session: sending the turn again
-                        // would invite doing it twice. Only a turn that did nothing goes again
-                        // as it was.
-                        if self.acted || refusals.occurred() {
-                            blocks = vec![text(prompt::continue_after(&retry::first_line(&e)))];
-                        }
-                        turn += 1;
-                        continue;
+                Err(e) => {
+                    if self.cancelled() {
+                        return Ok(());
                     }
-                    Again::Stop => return Ok(()),
-                },
+                    let until = self.schedule_retry(&mut tries, turn, &e)?;
+                    // What ran before the error stays in the session. Only a turn that
+                    // did nothing goes again as it was.
+                    intent =
+                        TurnIntent::retry(blocks, self.acted || refusals.occurred(), &e, until);
+                    turn += 1;
+                    continue;
+                }
             };
             if can_resume {
                 conversation.unfinished = false;
@@ -748,20 +783,7 @@ impl Session {
             }
             tries = Tries::default();
             tracing::info!(turn, stop_reason = ?stop, "turn ended");
-            if stop == StopReason::Cancelled && refusals.occurred() {
-                if self.wakes.borrow().cancelled || finished(&self.assignment_now().await?) {
-                    return Ok(());
-                }
-                blocks = vec![text(
-                    "A tool permission was declined. Continue the Work Item from where you stopped and leave that tool call declined.",
-                )];
-                turn += 1;
-                continue;
-            }
-            blocks = match self.next(cx).await? {
-                Some(t) => vec![text(t)],
-                None => return Ok(()),
-            };
+            intent = TurnIntent::after_success(stop, refusals.occurred());
             turn += 1;
         }
     }
@@ -872,13 +894,12 @@ impl Session {
     /// A turn the harness failed: wait and send it again, or give up on the item. A model
     /// limit is a wait on the model account, reported `waiting` until the reset; any other
     /// failure is reported `retrying`. Neither is sent before its time, by the wall clock.
-    async fn after_failure(
+    fn schedule_retry(
         &mut self,
-        cx: &ConnectionTo<Agent>,
         tries: &mut Tries,
         turn: u64,
         error: &str,
-    ) -> Result<Again, String> {
+    ) -> Result<SystemTime, String> {
         let cause = retry::classify(error);
         let now = SystemTime::now();
         let first = retry::first_line(error);
@@ -918,39 +939,31 @@ impl Session {
                 turn,
             },
         });
-        if self.wait_until(cx, until).await? {
-            Ok(Again::Retry)
-        } else {
-            Ok(Again::Stop)
-        }
+        Ok(until)
     }
 
     /// Waits until `until` by the wall clock, which goes on while the runner is suspended:
     /// `false` when the item is accepted or cancelled meanwhile. The time is read again at
-    /// each wake (a resume after a suspend is one) and at least each poll, and the turn goes
-    /// at once when it is up. The Work Item is read at the start and on each wake or poll
-    /// before the deadline. A wake also reports the status again. A read that fails is logged and tried
-    /// again at the next poll or wake: Matara being down does not end the wait.
-    /// Something new in the inbox does not end the wait: the turn sent again takes it in.
+    /// each wake (a resume after a suspend is one) and at least each poll. Reads before the
+    /// deadline can end the wait on a terminal item. At the deadline the turn gate reads
+    /// again to decide whether to start. Read errors leave the wait in place.
     async fn wait_until(
         &mut self,
         cx: &ConnectionTo<Agent>,
         until: SystemTime,
     ) -> Result<bool, String> {
-        let mut read = true;
         loop {
-            if read {
-                self.wakes.mark_unchanged();
-                match self.matara.agent().await {
-                    Ok(a) => {
-                        self.assignment = a.clone();
-                        if finished(&a) {
-                            return Ok(false);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "while waiting: cannot read the Work Item; trying again at the next poll");
-                    }
+            if self.cancelled() {
+                return Ok(false);
+            }
+            if until <= SystemTime::now() {
+                return Ok(true);
+            }
+            match self.read_assignment(false).await {
+                Ok(Some(a)) if !finished(&a) => {}
+                Ok(_) => return Ok(false),
+                Err(e) => {
+                    tracing::warn!(error = %e, "while waiting: cannot read the Work Item; trying again at the next poll or wake");
                 }
             }
             let left = until.duration_since(SystemTime::now()).unwrap_or_default();
@@ -958,20 +971,18 @@ impl Session {
                 return Ok(true);
             }
             tokio::select! {
+                biased;
                 r = self.wakes.changed() => {
                     r.map_err(|_| "the wake stream stopped".to_owned())?;
-                    if self.wakes.borrow().cancelled {
-                        tracing::info!("the Work Item is Cancelled; stopping");
+                    if self.cancelled() {
                         return Ok(false);
                     }
-                    // Due by the wall clock: go at once; the turn's end reads the item anyway.
-                    read = until > SystemTime::now();
-                    if read {
+                    if until > SystemTime::now() {
                         tracing::info!(until = %transcript::rfc3339_of(until), "woken before the wait is over; waiting on");
                         self.reporter.again();
                     }
                 }
-                () = tokio::time::sleep(left.min(self.poll)) => read = until > SystemTime::now(),
+                () = tokio::time::sleep(left.min(self.poll)) => {}
                 () = cx.incoming_closed() => return Err(format!("the {} harness closed the connection while waiting", self.harness)),
             }
         }
@@ -1069,38 +1080,83 @@ impl Session {
         }
     }
 
-    async fn next(&mut self, cx: &ConnectionTo<Agent>) -> Result<Option<String>, String> {
-        let mut woke = None;
+    /// The only route to starting a turn. Read before deciding to dispatch or park.
+    async fn turn_ready(
+        &mut self,
+        cx: &ConnectionTo<Agent>,
+        intent: &TurnIntent,
+        mut startup: bool,
+    ) -> Result<bool, String> {
+        let retrying = if let TurnIntent::Retry { until, .. } = intent {
+            if !self.wait_until(cx, *until).await? {
+                return Ok(false);
+            }
+            true
+        } else {
+            false
+        };
+        let mut idle = false;
+        let mut woken = false;
         loop {
-            self.wakes.mark_unchanged();
-            let a = self.assignment_now().await?;
-            if finished(&a) {
-                return Ok(None);
+            // The post-setup read fails fast. Ordinary subsequent reads use bounded
+            // backoff, while a due retry waits for a fresh read on each wake or poll.
+            let read = self.read_assignment(!startup && !retrying).await;
+            startup = false;
+            let mut a = match read {
+                Ok(Some(a)) => a,
+                Ok(None) => return Ok(false),
+                Err(e) if retrying => {
+                    tracing::warn!(error = %e, "retry is due: cannot read the Work Item; trying again at the next poll or wake");
+                    woken = matches!(self.wait(cx).await?, Woke::Wake);
+                    if self.cancelled() {
+                        return Ok(false);
+                    }
+                    if woken && !idle {
+                        self.reporter.again();
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if finished(&a) || self.cancelled() {
+                return Ok(false);
             }
-            if a.pending > 0 {
-                return Ok(Some(prompt::wake(a.pending)));
+            if intent.runnable(&a.state, a.pending) {
+                // A wake during an otherwise runnable read may invalidate its answer.
+                // Leave wakes during blocked reads or parking for wait() to consume.
+                if self.wakes.has_changed().unwrap_or(false) {
+                    woken = true;
+                    continue;
+                }
+                // The item's inputs are fixed at creation. Keep the local paths from startup.
+                a.attachments = std::mem::take(&mut self.assignment.attachments);
+                self.assignment = a;
+                return Ok(true);
             }
-            tracing::info!(state = %a.state, "waiting for something new in the inbox");
-            // Idle: reported once, and again after a wake that led to no turn (a resume is
-            // one), not after a poll that found nothing.
-            match woke {
-                Some(Woke::Wake) => self.reporter.again(),
-                Some(Woke::Poll) => {}
-                None => self.reporter.report(Status::Idle),
+            if a.state == "paused" {
+                tracing::info!("waiting while the Work Item is paused");
+            } else {
+                tracing::info!(state = %a.state, "waiting for something new in the inbox");
             }
-            // Parked: nothing is pending, so the runner is idle until a wake or a poll. A
-            // failure is only logged: the runner loses nothing by waiting unmarked.
+            if !idle {
+                self.reporter.report(Status::Idle);
+                idle = true;
+            } else if woken {
+                self.reporter.again();
+            }
+            // Renew the parked signal on each blocked read, including after polling.
             if !self.reporter.is_awaiting_approval()
                 && let Err(e) = self.matara.parked().await
             {
                 tracing::warn!(error = %e, "could not tell Matara that the runner is waiting");
             }
-            woke = Some(self.wait(cx).await?);
+            woken = matches!(self.wait(cx).await?, Woke::Wake);
         }
     }
 
     async fn wait(&mut self, cx: &ConnectionTo<Agent>) -> Result<Woke, String> {
         tokio::select! {
+            biased;
             r = self.wakes.changed() => r.map(|()| Woke::Wake).map_err(|_| "the wake stream stopped".to_owned()),
             () = tokio::time::sleep(self.poll) => {
                 tracing::info!(poll_seconds = self.poll.as_secs(), "no wake; reading the Work Item again");
@@ -1110,24 +1166,44 @@ impl Session {
         }
     }
 
-    async fn assignment_now(&mut self) -> Result<Assignment, String> {
-        let mut last = String::new();
-        for attempt in 0..=5u32 {
-            match self.matara.agent().await {
-                Ok(a) => {
-                    self.assignment = a.clone();
-                    return Ok(a);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, attempt, "cannot read the Work Item; retrying");
-                    last = e;
-                    if attempt < 5 {
+    fn cancelled(&self) -> bool {
+        if self.wakes.borrow().cancelled {
+            tracing::info!("the Work Item is Cancelled; stopping");
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn read_assignment(&mut self, backoff: bool) -> Result<Option<Assignment>, String> {
+        self.wakes.mark_unchanged();
+        // Checking for cancellation must leave other wakes unread on the gate's receiver.
+        let mut wakes = self.wakes.clone();
+        let read = async {
+            let mut attempt = 0;
+            loop {
+                match self.matara.agent().await {
+                    Err(e) if backoff => {
+                        tracing::warn!(error = %e, attempt, "cannot read the Work Item; retrying");
+                        if attempt == 5 {
+                            return Err(e);
+                        }
                         tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                        attempt += 1;
                     }
+                    result => return result,
                 }
             }
+        };
+        let result = tokio::select! {
+            biased;
+            Ok(_) = wakes.wait_for(|w| w.cancelled) => Ok(None),
+            a = read => a.map(Some),
+        };
+        if self.cancelled() {
+            return Ok(None);
         }
-        Err(last)
+        result
     }
 }
 
