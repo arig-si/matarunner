@@ -4,7 +4,7 @@ use std::{
     convert::Infallible,
     process::Output,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -30,7 +30,11 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, process::Child, sync::watch};
+use tokio::{
+    net::TcpListener,
+    process::Child,
+    sync::{oneshot, watch},
+};
 use tokio_stream::wrappers::WatchStream;
 
 pub const ITEM: &str = "01900000-0000-7000-8000-0000000000a1";
@@ -83,13 +87,17 @@ pub struct Floor {
     pub session_down: bool,
     /// Answer every `PUT /session` with this status and a problem body, as Matara's 422.
     pub refuse_sessions_with: Option<u16>,
-    /// Answer `/agent` with 502 once the first turn is filed and until the second is: the wait
-    /// after a failed first turn.
+    /// Answer `/agent` with 502 after the first turn is filed, until the test restores reads.
     pub agent_down_while_waiting: bool,
+    pub refused_agent_reads: Vec<Instant>,
     /// The wake streams open now.
     pub wake_open: usize,
+    /// Whether a wake stream has emitted its initial state.
+    pub wake_baseline_sent: bool,
     /// How many times `/agent` was read.
     pub agent_reads: usize,
+    /// Signal once the next successful `/agent` response is captured, then wait to release it.
+    pub hold_agent_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// Each heartbeat that arrived, answered or not.
     pub heartbeats: Vec<Beat>,
     /// Answer `PUT /heartbeat` with this status and a problem body, as a Matara instance that
@@ -258,8 +266,8 @@ impl Fake {
         self.wake.send_modify(|n| *n += 1);
     }
 
-    fn arrive(&self, entry: String) {
-        self.floor.lock().unwrap().inbox.push(entry);
+    pub fn arrive(&self, entry: impl Into<String>) {
+        self.floor.lock().unwrap().inbox.push(entry.into());
         self.wake.send_modify(|n| *n += 1);
     }
 }
@@ -372,31 +380,39 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
 
 async fn agent(State(f): State<Fake>) -> Response {
     let mut a = (*f.agent).clone();
-    let mut floor = f.floor.lock().unwrap();
-    floor.agent_reads += 1;
-    if floor.agent_down_while_waiting && floor.usage.len() == 1 {
-        return (
-            axum::http::StatusCode::BAD_GATEWAY,
-            Json(json!({"errors":{"detail": "Matara is down"}})),
-        )
-            .into_response();
-    }
-    a["state"] = json!(floor.state);
-    a["pending"] = json!(floor.inbox.len());
-    a["request"] = json!(floor.request);
-    a["push_back_round"] = json!(floor.push_back_round);
-    a["actual"] = match floor.run {
-        Some(run) => {
-            json!({"value": "running", "run": run, "crashes": 0, "since": "2026-11-26T10:00:00Z"})
+    let hold = {
+        let mut floor = f.floor.lock().unwrap();
+        floor.agent_reads += 1;
+        if floor.agent_down_while_waiting && !floor.usage.is_empty() {
+            floor.refused_agent_reads.push(Instant::now());
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                Json(json!({"errors":{"detail": "Matara is down"}})),
+            )
+                .into_response();
         }
-        None => Value::Null,
+        a["state"] = json!(floor.state);
+        a["pending"] = json!(floor.inbox.len());
+        a["request"] = json!(floor.request);
+        a["push_back_round"] = json!(floor.push_back_round);
+        a["actual"] = match floor.run {
+            Some(run) => {
+                json!({"value": "running", "run": run, "crashes": 0, "since": "2026-11-26T10:00:00Z"})
+            }
+            None => Value::Null,
+        };
+        a["session"] = floor
+            .sessions
+            .last()
+            .cloned()
+            .map(public_session)
+            .unwrap_or(Value::Null);
+        floor.hold_agent_read.take()
     };
-    a["session"] = floor
-        .sessions
-        .last()
-        .cloned()
-        .map(public_session)
-        .unwrap_or(Value::Null);
+    if let Some((captured, release)) = hold {
+        captured.send(()).unwrap();
+        release.await.unwrap();
+    }
     Json(json!({"data": a})).into_response()
 }
 
@@ -536,7 +552,7 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
         })
         .flat_map(move |_| {
             let _ = &link;
-            let floor = fake.floor.lock().unwrap();
+            let mut floor = fake.floor.lock().unwrap();
             let (state, pending) = (floor.state.clone(), floor.inbox.len());
             let mut frames = Vec::new();
             let mut emit = |name, data: Value| {
@@ -549,6 +565,7 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
             } else {
                 if last.0.as_ref() != Some(&state) {
                     emit("state".into(), json!({"state": state}));
+                    floor.wake_baseline_sent |= last.0.is_none();
                 }
                 if last.1 != pending && pending > 0 {
                     emit("inbox".into(), json!({"pending": pending}));

@@ -8,6 +8,10 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 - Station prompts call a question or direction sent with `ask` an Ask. (#12)
 
+### Fixed
+
+- The runner waits while its Work Item is paused before starting any turn, including after a restart or retry. (#13)
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
