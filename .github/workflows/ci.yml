@@ -51,11 +51,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      - name: Free disk space
-        # The image holds Chromium, Node, Python and Rust toolchains: more than the default runner has room for.
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
+      - run: df -h /
 
       - uses: actions/checkout@v5
 
@@ -99,7 +95,7 @@ jobs:
           docker buildx imagetools inspect "localhost:5000/matarunner@$DIGEST"
           docker pull -q "localhost:5000/matarunner@$DIGEST"
           docker image inspect "localhost:5000/matarunner@$DIGEST" --format '{{.Os}}/{{.Architecture}} {{.Size}} {{json .Config.Labels}}'
-          docker run --rm "localhost:5000/matarunner@$DIGEST" --version
+          docker run --rm "localhost:5000/matarunner@$DIGEST" --check-image
           curl -s http://localhost:5000/v2/matarunner/tags/list
           df -h /
 
