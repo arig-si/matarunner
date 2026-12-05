@@ -9,7 +9,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # One group per commit on main: runs sharing a group wait for each other, and
+  # GitHub drops all but the newest waiting run, leaving commits without an image.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -29,3 +31,107 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+
+  # Every commit on main gets an image tagged with its full SHA, once check has
+  # passed. Each platform builds on its own architecture and is pushed without a
+  # tag; the image job then tags the two together. Version tags and "latest"
+  # belong to release.yml.
+  image-build:
+    needs: check
+    if: github.event_name == 'push'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Free disk space
+        # The image holds Chromium, Node, Python and Rust toolchains: more than the default runner has room for.
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/arig-si/matarunner
+          # Not pushed from here; it is the value of the version label.
+          tags: |
+            type=raw,value=${{ github.sha }}
+          flavor: |
+            latest=false
+          # The same labels as in release.yml.
+          labels: |
+            org.opencontainers.image.source=https://github.com/arig-si/matarunner
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.vendor=Engineering Freedom Ltd
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: image
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=ghcr.io/arig-si/matarunner,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Save the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
+
+  image:
+    needs: image-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag both platforms with the commit
+        working-directory: digests
+        env:
+          IMAGE: ghcr.io/arig-si/matarunner
+        run: |
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_SHA" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA"

@@ -4,6 +4,10 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Publish an image for every commit on main (#14)
+
 ### Changed
 
 - Station prompts call a question or direction sent with `ask` an Ask. (#12)
