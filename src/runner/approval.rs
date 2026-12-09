@@ -22,10 +22,7 @@ use agent_client_protocol::{
     },
 };
 use serde_json::json;
-use tokio::{
-    sync::{Notify, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -38,7 +35,6 @@ use crate::{
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
 const MCP_UPDATE_GRACE: Duration = Duration::from_millis(250);
-const RELEASE_GRACE: Duration = Duration::from_secs(15);
 
 type Reply = Responder<RequestPermissionResponse, V1>;
 
@@ -56,7 +52,6 @@ pub(super) struct Approvals {
 struct Connection {
     ended: bool,
     owner: Option<Arc<Owner>>,
-    jobs: Vec<JoinHandle<()>>,
     tool_calls: metadata::ToolCalls,
     refusals: TurnRefusals,
 }
@@ -115,34 +110,26 @@ impl Approvals {
     }
 
     fn start_owner(&self, connection: &mut Connection) {
-        let (claimed_tx, claimed) = watch::channel(false);
         let owner = Arc::new(Owner {
             key: ApprovalOwner {
                 run: self.floor.run(),
-                runner_session_id: Uuid::new_v4(),
             },
             floor: self.floor.clone(),
             reporter: self.reporter.clone(),
             stopped: CancellationToken::new(),
-            fenced: CancellationToken::new(),
             delivery: Mutex::new(()),
-            claimed,
         });
         self.reporter.set_approval_owner(owner.key);
         let job = owner.clone();
         let mut wake = self.wake.clone();
-        connection.jobs.retain(|job| !job.is_finished());
-        connection.jobs.push(tokio::spawn(async move {
-            let terminal = async {
-                let ended = async { wake.wait_for(|w| w.ended).await.map(|_| ()) };
-                tokio::select! {
-                    biased;
-                    Ok(()) = ended => job.fence(),
-                    () = job.stopped.cancelled() => {}
-                }
-            };
-            tokio::join!(job.claim_and_release(claimed_tx), terminal);
-        }));
+        tokio::spawn(async move {
+            let ended = async { wake.wait_for(|w| w.ended).await.map(|_| ()) };
+            tokio::select! {
+                biased;
+                Ok(()) = ended => job.stop(),
+                () = job.stopped.cancelled() => {}
+            }
+        });
         connection.owner = Some(owner);
     }
 
@@ -152,17 +139,6 @@ impl Approvals {
         connection.tool_calls.clear();
         if let Some(owner) = connection.owner.take() {
             owner.stop();
-        }
-    }
-
-    pub(super) async fn finish(&self) {
-        self.stop();
-        let jobs = std::mem::take(&mut self.connection.lock().unwrap().jobs);
-        if tokio::time::timeout(RELEASE_GRACE, futures::future::join_all(jobs))
-            .await
-            .is_err()
-        {
-            tracing::warn!("approval session release did not finish before runner exit");
         }
     }
 
@@ -319,10 +295,8 @@ struct Owner {
     floor: Matara,
     reporter: Reporter,
     stopped: CancellationToken,
-    fenced: CancellationToken,
     // Serializes local retirement with consuming a ready ACP responder.
     delivery: Mutex<()>,
-    claimed: watch::Receiver<bool>,
 }
 
 impl Owner {
@@ -332,85 +306,14 @@ impl Owner {
         self.reporter.clear_approval_owner(self.key);
     }
 
-    fn fence(&self) {
-        let _delivery = self.delivery.lock().unwrap();
-        self.fenced.cancel();
-        self.stopped.cancel();
-        self.reporter.clear_approval_owner(self.key);
-    }
-
-    async fn claim_and_release(&self, claimed: watch::Sender<bool>) {
-        let epoch = self
-            .stopped
-            .run_until_cancelled(retry(|| self.floor.approval_epoch(self.key.run)))
-            .await;
-        match epoch {
-            Some(Ok(epoch)) => self.claim(epoch.epoch, claimed).await,
-            Some(Err(error)) => self.lost_owner(error),
-            None => {}
-        }
-    }
-
-    async fn claim(&self, epoch: u64, claimed: watch::Sender<bool>) {
-        let mut backoff = FIRST_BACKOFF;
-        let mut uncertain = false;
-        loop {
-            if self.fenced.is_cancelled() || (self.stopped.is_cancelled() && !uncertain) {
-                return;
-            }
-            // A lost response may hide the current owner. Resolve using the original epoch
-            // and owner even on disconnect; an idempotent receipt lets us release it.
-            match self.floor.claim_approvals(self.key, epoch).await {
-                Ok(receipt) if receipt == self.key => {
-                    claimed.send_replace(true);
-                    self.stopped.cancelled().await;
-                    break;
-                }
-                Ok(_) => {
-                    tracing::warn!("Matara returned a different approval owner");
-                    uncertain = true;
-                }
-                Err(ApprovalError::Retry(error)) => {
-                    tracing::warn!(%error, "could not confirm the approval claim");
-                    uncertain = true;
-                }
-                Err(ApprovalError::NotRunning) if self.stopped.is_cancelled() && uncertain => {
-                    break;
-                }
-                Err(ApprovalError::NotRunning) => {}
-                Err(error) => {
-                    self.lost_owner(error);
-                    return;
-                }
-            }
-            let delay = tokio::time::sleep(backoff);
-            if self.stopped.is_cancelled() {
-                delay.await;
-            } else {
-                tokio::select! {
-                    () = self.stopped.cancelled() => {}
-                    () = delay => {}
-                }
-            }
-            backoff = (backoff * 2).min(BACKOFF_CAP);
-        }
-        if let Some(Err(error)) = self
-            .fenced
-            .run_until_cancelled(retry(|| self.floor.release_approvals(self.key)))
-            .await
-        {
-            self.lost_owner(error);
-        }
-    }
-
     fn lost_owner(&self, error: ApprovalError) {
         match error {
             ApprovalError::Fenced(detail) | ApprovalError::Refused(detail) => {
-                tracing::debug!(%detail, run = self.key.run, "approval session ended");
+                tracing::debug!(%detail, run = self.key.run, "approvals of the run ended");
             }
-            _ => tracing::debug!(?error, run = self.key.run, "approval session ended"),
+            _ => tracing::debug!(?error, run = self.key.run, "approvals of the run ended"),
         }
-        self.fence();
+        self.stop();
     }
 
     async fn decline_unsupported(
@@ -441,25 +344,13 @@ impl Owner {
     }
 
     async fn diagnose(&self, tool_name: &str) -> bool {
-        if !self.wait_for_claim().await {
-            return false;
-        }
         let request_id = Uuid::new_v4();
         // A prompt can end immediately after a refusal. Save its diagnostic first
         // while the same approval owner is still live.
-        if let Err(error) = retry(|| {
-            self.floor
-                .approval_diagnostic(self.key, request_id, tool_name)
-        })
-        .await
-        {
+        if let Err(error) = retry(|| self.floor.approval_diagnostic(request_id, tool_name)).await {
             self.operation_failed(error);
         }
         !self.stopped.is_cancelled()
-    }
-
-    async fn wait_for_claim(&self) -> bool {
-        self.claimed.clone().wait_for(|ready| *ready).await.is_ok()
     }
 
     async fn hold(
@@ -472,13 +363,7 @@ impl Owner {
         refusals: TurnRefusals,
     ) {
         let cancellation = reply.cancellation();
-        let claimed = tokio::select! {
-            biased;
-            () = self.stopped.cancelled() => false,
-            () = cancellation.cancelled() => false,
-            ready = self.wait_for_claim() => ready,
-        };
-        if !claimed || cancellation.is_cancelled() {
+        if self.stopped.is_cancelled() || cancellation.is_cancelled() {
             let _ = reply.respond(cancelled());
             return;
         }
@@ -492,8 +377,6 @@ impl Owner {
                 actions,
             } = approval;
             let body = json!({
-                "run": self.key.run,
-                "runner_session_id": self.key.runner_session_id,
                 "request_id": Uuid::new_v4(),
                 "tool_name": tool_name,
                 "title": title,
@@ -584,7 +467,7 @@ impl Owner {
     async fn withdraw(&self, id: Uuid) {
         if let Some(Err(error)) = self
             .stopped
-            .run_until_cancelled(retry(|| self.floor.close_approval(self.key, id)))
+            .run_until_cancelled(retry(|| self.floor.close_approval(id)))
             .await
         {
             self.operation_failed(error);
@@ -601,7 +484,7 @@ impl Owner {
         let mut backoff = FIRST_BACKOFF;
         let mut watching = true;
         loop {
-            let after = match self.floor.read_approval(self.key, id).await {
+            let after = match self.floor.read_approval(id).await {
                 Ok(record) if record.id == id && record.run == self.key.run => {
                     match record.state.as_str() {
                         "waiting" => {
