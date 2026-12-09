@@ -10,6 +10,7 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- Drop the approval claim; Matara fences approvals by Run (#15)
 - Station prompts call a question or direction sent with `ask` an Ask. (#12)
 
 ### Fixed
