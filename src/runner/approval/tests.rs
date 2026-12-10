@@ -35,11 +35,9 @@ struct Floor {
     commit_diagnostic: Notify,
     raised_lost: Notify,
     closed_lost: Notify,
-    claim: Mutex<Option<Value>>,
     diagnostic: Mutex<Option<(Uuid, Value)>>,
     lost_body: Mutex<Option<Value>>,
     answered: AtomicBool,
-    released: AtomicBool,
 }
 
 fn record(id: Uuid, answered: bool) -> Json<Value> {
@@ -77,15 +75,7 @@ async fn diagnose(
     Json(body): Json<Value>,
 ) -> StatusCode {
     {
-        let claim = floor.claim.lock().unwrap();
-        assert_eq!(
-            body,
-            json!({
-                "run": 4,
-                "runner_session_id": claim.as_ref().unwrap()["runner_session_id"],
-                "tool_name": "unsupported",
-            })
-        );
+        assert_eq!(body, json!({"tool_name": "unsupported"}));
         let mut original = floor.diagnostic.lock().unwrap();
         let Some(original) = original.as_ref() else {
             *original = Some((id, body));
@@ -121,29 +111,6 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
         let floor = Arc::new(Floor::default());
         let (wake_tx, wake) = watch::channel(0_u64);
         let routes = Router::new()
-            .route(
-                "/approval-session",
-                get(async |State(floor): State<Arc<Floor>>| {
-                    floor.working.notified().await;
-                    Json(json!({"data": {"epoch": 3}}))
-                })
-                .put(
-                    async |State(floor): State<Arc<Floor>>, Json(body): Json<Value>| {
-                        let mut claim = floor.claim.lock().unwrap();
-                        if let Some(saved) = claim.as_ref() {
-                            assert_eq!(&body, saved);
-                            return Json(json!({"data": body})).into_response();
-                        }
-                        assert_eq!(body["expected_epoch"], 3);
-                        *claim = Some(body);
-                        StatusCode::BAD_GATEWAY.into_response()
-                    },
-                )
-                .delete(async |State(floor): State<Arc<Floor>>| {
-                    floor.released.store(true, Ordering::SeqCst);
-                    StatusCode::NO_CONTENT
-                }),
-            )
             .route(
                 "/wake",
                 get(move || async move {
@@ -181,13 +148,10 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
                 put(
                     async |State(floor): State<Arc<Floor>>, Json(body): Json<Value>| {
                         if body["status"] == "working" {
-                            assert!(body.get("runner_session_id").is_none());
                             floor.working.notify_one();
                         } else {
-                            let owner = floor.claim.lock().unwrap();
                             assert_eq!(body, json!({
                                 "status": "waiting", "waiting_for": "approval", "turn": 2, "run": 4,
-                                "runner_session_id": owner.as_ref().unwrap()["runner_session_id"],
                             }));
                             floor.waiting.notify_one();
                         }
@@ -242,6 +206,7 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
             .connect_with(agent, async |cx| {
                 approvals.start();
                 reporter.report(Status::Working { turn: 2 });
+                floor.working.notified().await;
                 let refusals = approvals.begin_turn();
                 cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
@@ -281,8 +246,6 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
             })
             .await
             .unwrap();
-        approvals.finish().await;
-        assert!(floor.released.load(Ordering::SeqCst));
         server.abort();
     })
     .await

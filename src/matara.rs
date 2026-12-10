@@ -202,15 +202,9 @@ pub struct Woken {
     pub cancelled: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApprovalOwner {
     pub run: i64,
-    pub runner_session_id: Uuid,
-}
-
-#[derive(Deserialize)]
-pub struct ApprovalEpoch {
-    pub epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -529,59 +523,15 @@ impl Matara {
         .await
     }
 
-    pub async fn approval_epoch(&self, run: i64) -> Result<ApprovalEpoch, ApprovalError> {
-        approval_data(
-            self.http
-                .get(format!("{}/approval-session", self.base))
-                .query(&[("run", run)]),
-            "read the approval epoch",
-        )
-        .await
-    }
-
-    pub async fn claim_approvals(
-        &self,
-        owner: ApprovalOwner,
-        expected_epoch: u64,
-    ) -> Result<ApprovalOwner, ApprovalError> {
-        approval_data(
-            self.http
-                .put(format!("{}/approval-session", self.base))
-                .json(&serde_json::json!({
-                    "run": owner.run,
-                    "runner_session_id": owner.runner_session_id,
-                    "expected_epoch": expected_epoch,
-                })),
-            "claim the approval session",
-        )
-        .await
-    }
-
-    pub async fn release_approvals(&self, owner: ApprovalOwner) -> Result<(), ApprovalError> {
-        approval_response(
-            self.http
-                .delete(format!("{}/approval-session", self.base))
-                .query(&owner),
-            "release the approval session",
-        )
-        .await
-        .map(|_| ())
-    }
-
     pub async fn approval_diagnostic(
         &self,
-        owner: ApprovalOwner,
         request_id: Uuid,
         tool_name: &str,
     ) -> Result<(), ApprovalError> {
         approval_response(
             self.http
                 .put(format!("{}/approval-diagnostics/{request_id}", self.base))
-                .json(&serde_json::json!({
-                    "run": owner.run,
-                    "runner_session_id": owner.runner_session_id,
-                    "tool_name": tool_name,
-                })),
+                .json(&serde_json::json!({"tool_name": tool_name})),
             "report an unsupported approval request",
         )
         .await
@@ -601,29 +551,19 @@ impl Matara {
         .await
     }
 
-    pub async fn read_approval(
-        &self,
-        owner: ApprovalOwner,
-        id: Uuid,
-    ) -> Result<ApprovalRecord, ApprovalError> {
+    pub async fn read_approval(&self, id: Uuid) -> Result<ApprovalRecord, ApprovalError> {
         approval_data(
             self.http
-                .get(format!("{}/approval-requests/{id}", self.base))
-                .query(&owner),
+                .get(format!("{}/approval-requests/{id}", self.base)),
             "read the approval request",
         )
         .await
     }
 
-    pub async fn close_approval(
-        &self,
-        owner: ApprovalOwner,
-        id: Uuid,
-    ) -> Result<(), ApprovalError> {
+    pub async fn close_approval(&self, id: Uuid) -> Result<(), ApprovalError> {
         approval_response(
             self.http
-                .put(format!("{}/approval-requests/{id}/close", self.base))
-                .json(&owner),
+                .put(format!("{}/approval-requests/{id}/close", self.base)),
             "close the approval request",
         )
         .await
@@ -830,14 +770,9 @@ async fn approval_response(
             408 | 429 | 500..=599 => ApprovalError::Retry(error),
             409 if error.ends_with("Approval run is not running yet") => ApprovalError::NotRunning,
             401 | 403 => ApprovalError::Fenced(error),
-            409 if [
-                "Approval session was replaced",
-                "Approval run ended",
-                "Work Item ended",
-                "Work Order ended",
-            ]
-            .iter()
-            .any(|detail| error.ends_with(detail)) =>
+            409 if ["Approval run ended", "Work Item ended", "Work Order ended"]
+                .iter()
+                .any(|detail| error.ends_with(detail)) =>
             {
                 ApprovalError::Fenced(error)
             }

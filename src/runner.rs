@@ -462,7 +462,6 @@ async fn work_on(
         // A signal or a connection error can interrupt the session before its cleanup.
         session.transcript.finish().await;
     }
-    approvals.finish().await;
     result
 }
 

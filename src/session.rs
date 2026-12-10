@@ -101,10 +101,9 @@ impl Status {
                 }
                 put("turn", json!(turn));
             }
-            Status::Approval { owner, turn } => {
+            Status::Approval { turn, .. } => {
                 put("waiting_for", json!("approval"));
                 put("turn", json!(turn));
-                put("runner_session_id", json!(owner.runner_session_id));
             }
             Status::Retrying {
                 until,
