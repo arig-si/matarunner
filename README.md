@@ -125,7 +125,7 @@ Setup and both local harnesses' tool shells receive these values:
 | `MATARA_RUN` | The assigned launch generation in decimal |
 | `MATARA_TOKEN` | The Work Item bearer read from `MATARUNNER_RUNNER_TOKEN_FILE` |
 
-A failed setup script holds the Work Item with a generic reason. The runner includes the last 2,000 characters of the script's combined standard output and standard error in the Session report's private `setup_output` field, visible to authorized people on the Work Order. The runner reads the export file only after a successful script exit. Successful output is discarded. The runner keeps heartbeat and wake active during setup and stops setup and its process group on item cancellation, final end or runner shutdown.
+A failed setup script holds the Work Item with a generic reason. The runner includes the last 2,000 characters of the script's combined standard output and standard error in the Session report's private `setup_output` field, visible to authorized users on the Work Order. The runner reads the export file only after a successful script exit. Successful output is discarded. The runner keeps heartbeat and wake active during setup and stops setup and its process group on item cancellation, final end or runner shutdown.
 
 ## Heartbeat
 
