@@ -562,8 +562,8 @@ impl TurnIntent {
         Self::Retry { blocks, until }
     }
 
-    fn runnable(&self, wanted_running: bool, pending: u64) -> bool {
-        wanted_running && (!matches!(self, Self::Inbox) || pending > 0)
+    fn runnable(&self, out_of_budget: bool, pending: u64) -> bool {
+        !out_of_budget && (!matches!(self, Self::Inbox) || pending > 0)
     }
 }
 
@@ -1120,7 +1120,7 @@ impl Session {
             if finished(&a) || self.cancelled() {
                 return Ok(false);
             }
-            if intent.runnable(a.wanted_running(), a.pending) {
+            if intent.runnable(a.out_of_budget(), a.pending) {
                 // A wake during an otherwise runnable read may invalidate its answer.
                 // Leave wakes during blocked reads or parking for wait() to consume.
                 if self.wakes.has_changed().unwrap_or(false) {
@@ -1132,14 +1132,8 @@ impl Session {
                 self.assignment = a;
                 return Ok(true);
             }
-            if !a.wanted_running() {
-                let wanted = a.wanted.as_ref();
-                tracing::info!(
-                    wanted = wanted.map_or("unknown", |w| w.value.as_str()),
-                    reason = wanted.and_then(|w| w.reason.as_deref()),
-                    state = %a.state,
-                    "waiting until Matara wants the runner running"
-                );
+            if a.out_of_budget() {
+                tracing::info!(state = %a.state, "waiting while the Work Item is out of budget");
             } else {
                 tracing::info!(state = %a.state, "waiting for something new in the inbox");
             }

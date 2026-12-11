@@ -164,8 +164,10 @@ pub struct Wanted {
 }
 
 impl Agent {
-    pub fn wanted_running(&self) -> bool {
-        self.wanted.as_ref().is_some_and(|w| w.value == "running")
+    pub fn out_of_budget(&self) -> bool {
+        self.wanted
+            .as_ref()
+            .is_some_and(|w| w.value == "idle" && w.reason.as_deref() == Some("budget"))
     }
 
     pub fn accepted(&self) -> bool {
@@ -983,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn works_only_while_wanted_running() {
+    fn is_out_of_budget_only_while_wanted_idle_for_the_budget() {
         let at = |wanted: serde_json::Value| -> Agent {
             serde_json::from_value(serde_json::json!({
                 "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": "in_work", "pending": 0,
@@ -992,14 +994,16 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(at(serde_json::json!({"value": "running", "reason": null, "ask_id": null, "since": "2026-12-11T00:00:00Z"})).wanted_running());
-        let idle = at(
-            serde_json::json!({"value": "idle", "reason": "ask", "ask_id": "ask_1", "since": "2026-12-11T00:00:00Z"}),
-        );
-        assert!(!idle.wanted_running());
-        assert_eq!(idle.wanted.unwrap().reason.as_deref(), Some("ask"));
-        assert!(!at(serde_json::json!({"value": "stopped"})).wanted_running());
-        assert!(!at(serde_json::Value::Null).wanted_running());
+        let wanted = |value: &str, reason: Option<&str>| {
+            at(
+                serde_json::json!({"value": value, "reason": reason, "ask_id": null, "since": "2026-12-11T00:00:00Z"}),
+            )
+        };
+        assert!(wanted("idle", Some("budget")).out_of_budget());
+        assert!(!wanted("idle", Some("ask")).out_of_budget());
+        assert!(!wanted("idle", Some("customer")).out_of_budget());
+        assert!(!wanted("running", None).out_of_budget());
+        assert!(!at(serde_json::Value::Null).out_of_budget());
     }
 
     #[test]

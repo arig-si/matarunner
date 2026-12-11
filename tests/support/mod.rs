@@ -50,6 +50,7 @@ pub const STATION: &str = "st-1";
 pub struct Floor {
     pub state: String,
     pub waited_ask: Option<String>,
+    pub paused_above: bool,
     pub inbox: Vec<String>,
     pub usage: Vec<Value>,
     /// Each `PUT /parked`, as the number of Spend Reports filed before it: a runner that
@@ -272,6 +273,11 @@ impl Fake {
         self.wake.send_modify(|n| *n += 1);
     }
 
+    pub fn pause_above(&self, paused: bool) {
+        self.floor.lock().unwrap().paused_above = paused;
+        self.wake.send_modify(|n| *n += 1);
+    }
+
     pub fn arrive(&self, entry: impl Into<String>) {
         self.floor.lock().unwrap().inbox.push(entry.into());
         self.wake.send_modify(|n| *n += 1);
@@ -319,6 +325,7 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
         floor: Arc::new(Mutex::new(Floor {
             state: "in_work".into(),
             waited_ask: None,
+            paused_above: false,
             archive_delay: Duration::ZERO,
             archive_served_at: None,
             request,
@@ -553,6 +560,7 @@ fn wanted(floor: &Floor) -> Value {
         ("accepted" | "cancelled", _) => ("stopped", None),
         ("pushed_back" | "in_review", _) => ("idle", Some("customer")),
         ("paused", _) => ("idle", Some("budget")),
+        _ if floor.paused_above => ("idle", Some("budget")),
         (_, Some(_)) => ("idle", Some("ask")),
         _ => ("running", None),
     };
