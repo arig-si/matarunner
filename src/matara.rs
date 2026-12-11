@@ -152,9 +152,24 @@ pub struct Agent {
     pub profile: Option<Profile>,
     #[serde(default)]
     pub stations: Vec<Target>,
+    #[serde(default)]
+    pub wanted: Option<Wanted>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Wanted {
+    pub value: String,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl Agent {
+    pub fn out_of_budget(&self) -> bool {
+        self.wanted
+            .as_ref()
+            .is_some_and(|w| w.value == "idle" && w.reason.as_deref() == Some("budget"))
+    }
+
     pub fn accepted(&self) -> bool {
         self.state == "accepted"
     }
@@ -642,7 +657,7 @@ impl Matara {
         tokio::spawn(async move {
             let initial = Duration::from_millis(250);
             let mut delay = initial;
-            let mut last = String::new();
+            let mut last = Seen::default();
             loop {
                 let opened = tokio::time::Instant::now();
                 tokio::select! {
@@ -686,7 +701,7 @@ impl Matara {
         &self,
         tx: &watch::Sender<Woken>,
         approval_tx: &watch::Sender<ApprovalWake>,
-        last: &mut String,
+        last: &mut Seen,
     ) -> Result<bool, String> {
         let opening = self
             .http
@@ -740,11 +755,18 @@ impl Matara {
                         return Ok(true);
                     }
                     Some(Wake::State(state)) => {
-                        if !last.is_empty() && state != *last {
+                        if !last.state.is_empty() && state != last.state {
                             tracing::info!(%state, "woken: the Work Item changed state");
                             tx.send_modify(|w| w.count += 1);
                         }
-                        *last = state;
+                        last.state = state;
+                    }
+                    Some(Wake::Wanted(wanted)) => {
+                        if !last.wanted.is_empty() && wanted != last.wanted {
+                            tracing::info!(%wanted, "woken: what Matara wants of the runner changed");
+                            tx.send_modify(|w| w.count += 1);
+                        }
+                        last.wanted = wanted;
                     }
                     None => {}
                 }
@@ -855,6 +877,12 @@ fn split_event(buf: &str) -> Option<(String, String)> {
     Some((buf[..i].to_owned(), buf[i + 2..].to_owned()))
 }
 
+#[derive(Default)]
+struct Seen {
+    state: String,
+    wanted: String,
+}
+
 #[derive(Debug, PartialEq)]
 enum Wake {
     Inbox(u64),
@@ -862,6 +890,7 @@ enum Wake {
     Accepted,
     Cancelled,
     State(String),
+    Wanted(String),
 }
 
 fn wake_of(event: &str) -> Option<Wake> {
@@ -892,6 +921,11 @@ fn wake_of(event: &str) -> Option<Wake> {
             .get("state")?
             .as_str()
             .map(|s| Wake::State(s.to_owned())),
+        "wanted" => serde_json::from_str::<serde_json::Value>(&data)
+            .ok()?
+            .get("value")?
+            .as_str()
+            .map(|s| Wake::Wanted(s.to_owned())),
         _ => None,
     }
 }
@@ -928,6 +962,13 @@ mod tests {
             Some(Wake::ApprovalChanged(0))
         );
         assert_eq!(wake_of("event: approval_changed\ndata: {}"), None);
+        assert_eq!(
+            wake_of(
+                "event: wanted\ndata: {\"value\":\"idle\",\"reason\":\"ask\",\"ask_id\":\"ask_1\",\"since\":\"2026-12-11T00:00:00Z\"}"
+            ),
+            Some(Wake::Wanted("idle".into()))
+        );
+        assert_eq!(wake_of("event: wanted\ndata: {}"), None);
     }
 
     #[test]
@@ -941,6 +982,28 @@ mod tests {
         assert_eq!(a.acceptance.as_deref(), Some("a"));
         assert_eq!(a.rounds_left(), 1);
         assert!(a.attachments.is_empty(), "none sent reads as none");
+    }
+
+    #[test]
+    fn is_out_of_budget_only_while_wanted_idle_for_the_budget() {
+        let at = |wanted: serde_json::Value| -> Agent {
+            serde_json::from_value(serde_json::json!({
+                "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": "in_work", "pending": 0,
+                "station": {"id": "s", "name": "n", "setup": null},
+                "wanted": wanted
+            }))
+            .unwrap()
+        };
+        let wanted = |value: &str, reason: Option<&str>| {
+            at(
+                serde_json::json!({"value": value, "reason": reason, "ask_id": null, "since": "2026-12-11T00:00:00Z"}),
+            )
+        };
+        assert!(wanted("idle", Some("budget")).out_of_budget());
+        assert!(!wanted("idle", Some("ask")).out_of_budget());
+        assert!(!wanted("idle", Some("customer")).out_of_budget());
+        assert!(!wanted("running", None).out_of_budget());
+        assert!(!at(serde_json::Value::Null).out_of_budget());
     }
 
     #[test]

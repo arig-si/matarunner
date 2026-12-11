@@ -10,6 +10,7 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- Hold turns while Matara's Wanted for the Work Item is `idle` for the `budget`, read from the agent view and woken by the wake's `wanted` event, instead of while the Work Item's own state is `paused`; this also holds them while a Work Item above it is paused
 - Say user instead of person in the README and CONTRIBUTING, following Matara's rename (#16)
 - Drop the approval claim; Matara fences approvals by Run (#15)
 - Station prompts call a question or direction sent with `ask` an Ask. (#12)

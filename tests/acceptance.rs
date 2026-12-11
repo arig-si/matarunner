@@ -521,6 +521,55 @@ async fn reparks_after_each_paused_inbox_wake_and_takes_one_turn_when_resumed() 
 }
 
 #[tokio::test]
+async fn takes_a_turn_while_waiting_on_an_ask() {
+    let (fake, record, child) = start_parked_runner(WAKE_TEST_POLL_SECONDS).await;
+    fake.floor.lock().unwrap().state = "in_work".into();
+    fake.wait_on_ask(Some("ask-1"));
+    fake.arrive("A question from a child");
+    until("parking after the turn taken for the entry", || {
+        fake.parked().contains(&2)
+    })
+    .await;
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(record.of("prompt").len(), 2, "{log}");
+}
+
+#[tokio::test]
+async fn takes_no_turn_while_a_work_item_above_is_paused_and_one_once_it_resumes() {
+    let (fake, record, child) = start_parked_runner(WAKE_TEST_POLL_SECONDS).await;
+    fake.floor.lock().unwrap().state = "in_work".into();
+    fake.pause_above(true);
+    repark_without_prompt(&fake, &record, 2, "parking after the pause above").await;
+
+    fake.arrive("Entry while a Work Item above is paused");
+    repark_without_prompt(
+        &fake,
+        &record,
+        3,
+        "parking with a pending entry while a Work Item above is paused",
+    )
+    .await;
+
+    fake.pause_above(false);
+    until("parking after the turn taken once resumed", || {
+        fake.parked().contains(&2)
+    })
+    .await;
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(record.of("prompt").len(), 2, "{log}");
+    assert!(
+        log.contains("waiting while the Work Item is out of budget state=in_work"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
 async fn reparks_without_an_inbox_turn_when_resumed_with_nothing_pending() {
     let (fake, record, child) = start_parked_runner(WAKE_TEST_POLL_SECONDS).await;
     fake.set_state("paused");
