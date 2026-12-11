@@ -166,6 +166,7 @@ mod tests {
                 setup: None,
             },
             profile: None,
+            wanted: None,
             stations: vec![Target {
                 name: "beta".into(),
                 title: None,

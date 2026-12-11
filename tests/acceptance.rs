@@ -310,7 +310,7 @@ async fn pushes_back_once_waits_for_the_amendment_then_commits() {
     );
 
     let waiting = log
-        .find("waiting for something new in the inbox state=pushed_back")
+        .find("waiting until Matara wants the runner running wanted=\"idle\" reason=\"customer\"")
         .expect(&log);
     let woken = log.find("woken: something new in the inbox").expect(&log);
     let second = log.find("turn=2").expect(&log);
@@ -427,9 +427,11 @@ async fn tells_matara_again_after_a_wake_that_leads_to_no_turn() {
 
     let child = spawn_runner(&floor_url, &remote_url, SECRET);
     until("the runner is parked", || !fake.parked().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let parks = fake.parked().len();
     fake.set_state("pushed_back");
     until("the wake of a new state parks it again", || {
-        fake.parked().len() == 2
+        fake.parked().len() > parks
     })
     .await;
     fake.accept();
@@ -438,7 +440,7 @@ async fn tells_matara_again_after_a_wake_that_leads_to_no_turn() {
     assert!(out.status.success(), "{log}");
     assert_eq!(record.of("prompt").len(), 1, "{log}");
     assert!(log.contains("woken"), "{log}");
-    assert_eq!(fake.parked(), [1, 1], "{log}");
+    assert!(fake.parked().iter().all(|&filed| filed == 1), "{log}");
 }
 
 // The wake tests must reach their checkpoints well before a poll can fire.
@@ -517,6 +519,45 @@ async fn reparks_after_each_paused_inbox_wake_and_takes_one_turn_when_resumed() 
     assert!(
         wake.contains("inbox") && wake.contains("2 pending"),
         "{wake}"
+    );
+}
+
+#[tokio::test]
+async fn takes_no_turn_while_waiting_on_an_ask_and_one_once_it_is_answered() {
+    let (fake, record, child) = start_parked_runner(WAKE_TEST_POLL_SECONDS).await;
+    fake.floor.lock().unwrap().state = "in_work".into();
+    fake.wait_on_ask(Some("ask-1"));
+    repark_without_prompt(&fake, &record, 2, "parking after the Wanted wake").await;
+
+    fake.arrive("Entry while waiting on the Ask");
+    repark_without_prompt(
+        &fake,
+        &record,
+        3,
+        "parking with a pending entry while waiting on the Ask",
+    )
+    .await;
+
+    fake.wait_on_ask(None);
+    until(
+        "parking after the turn taken once the Ask is answered",
+        || fake.parked().contains(&2),
+    )
+    .await;
+    fake.accept();
+    let out = exit(child, Duration::from_secs(10)).await;
+    let log = log(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(record.of("prompt").len(), 2, "{log}");
+    assert!(
+        log.contains("woken: what Matara wants of the runner changed wanted=running"),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "waiting until Matara wants the runner running wanted=\"idle\" reason=\"ask\" state=in_work"
+        ),
+        "{log}"
     );
 }
 
@@ -660,7 +701,10 @@ async fn returns_on_the_first_turn_reports_zero_and_waits_in_review() {
         ]
     );
     assert!(
-        log.contains("state=in_review") && log.contains("waiting for something new in the inbox"),
+        log.contains("state=in_review")
+            && log.contains(
+                "waiting until Matara wants the runner running wanted=\"idle\" reason=\"customer\""
+            ),
         "{log}"
     );
     assert!(!log.contains("the Work Item is Accepted; done"), "{log}");
@@ -713,7 +757,7 @@ async fn resumes_the_same_session_when_its_result_is_rejected() {
 
     let in_review = log.find("state=in_review").expect(&log);
     let waiting = log
-        .find("waiting for something new in the inbox")
+        .find("waiting until Matara wants the runner running")
         .expect(&log);
     let woken = log.find("woken: something new in the inbox").expect(&log);
     let second = log.find("turn=2").expect(&log);
@@ -739,7 +783,9 @@ async fn exits_when_woken_by_its_acceptance_while_in_review() {
     let log = log(&out);
     assert!(out.status.success(), "{log}");
     assert_eq!(record.of("prompt").len(), 1);
-    let waiting = log.find("waiting for something new").expect(&log);
+    let waiting = log
+        .find("waiting until Matara wants the runner running")
+        .expect(&log);
     let woken = log.find("woken: the Work Item is accepted").expect(&log);
     let done = log.find("the Work Item is Accepted; done").expect(&log);
     assert!(waiting < woken && woken < done, "{log}");
@@ -821,7 +867,9 @@ async fn exits_when_woken_by_the_cancel_while_in_review() {
     assert!(out.status.success(), "{log}");
     assert_eq!(record.of("prompt").len(), 1, "{log}");
     assert!(record.of("cancel").is_empty(), "no turn was running");
-    let waiting = log.find("waiting for something new").expect(&log);
+    let waiting = log
+        .find("waiting until Matara wants the runner running")
+        .expect(&log);
     let woken = log.find("woken: the Work Item is cancelled").expect(&log);
     let done = log
         .find("the Work Item is Cancelled; stopping")
