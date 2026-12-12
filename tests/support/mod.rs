@@ -49,8 +49,6 @@ pub const STATION: &str = "st-1";
 #[derive(Default)]
 pub struct Floor {
     pub state: String,
-    pub waited_ask: Option<String>,
-    pub paused_above: bool,
     pub inbox: Vec<String>,
     pub usage: Vec<Value>,
     /// Each `PUT /parked`, as the number of Spend Reports filed before it: a runner that
@@ -268,16 +266,6 @@ impl Fake {
         self.wake.send_modify(|n| *n += 1);
     }
 
-    pub fn wait_on_ask(&self, ask: Option<&str>) {
-        self.floor.lock().unwrap().waited_ask = ask.map(Into::into);
-        self.wake.send_modify(|n| *n += 1);
-    }
-
-    pub fn pause_above(&self, paused: bool) {
-        self.floor.lock().unwrap().paused_above = paused;
-        self.wake.send_modify(|n| *n += 1);
-    }
-
     pub fn arrive(&self, entry: impl Into<String>) {
         self.floor.lock().unwrap().inbox.push(entry.into());
         self.wake.send_modify(|n| *n += 1);
@@ -324,8 +312,6 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
     let fake = Fake {
         floor: Arc::new(Mutex::new(Floor {
             state: "in_work".into(),
-            waited_ask: None,
-            paused_above: false,
             archive_delay: Duration::ZERO,
             archive_served_at: None,
             request,
@@ -406,7 +392,6 @@ async fn agent(State(f): State<Fake>) -> Response {
                 .into_response();
         }
         a["state"] = json!(floor.state);
-        a["wanted"] = wanted(&floor);
         a["pending"] = json!(floor.inbox.len());
         a["request"] = json!(floor.request);
         a["push_back_round"] = json!(floor.push_back_round);
@@ -555,24 +540,12 @@ async fn usage(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
         .into_response()
 }
 
-fn wanted(floor: &Floor) -> Value {
-    let (value, reason) = match (floor.state.as_str(), &floor.waited_ask) {
-        ("accepted" | "cancelled", _) => ("stopped", None),
-        ("pushed_back" | "in_review", _) => ("idle", Some("customer")),
-        ("paused", _) => ("idle", Some("budget")),
-        _ if floor.paused_above => ("idle", Some("budget")),
-        (_, Some(_)) => ("idle", Some("ask")),
-        _ => ("running", None),
-    };
-    json!({"value": value, "reason": reason, "ask_id": floor.waited_ask, "since": "2026-11-26T10:00:00Z"})
-}
-
 async fn wake(State(f): State<Fake>) -> impl IntoResponse {
     let fake = f.clone();
     let link = Link::open(&f);
     let mut cut = f.cut.subscribe();
     cut.mark_unchanged();
-    let mut last = (None, 0, Value::Null);
+    let mut last = (None, 0);
     let events = WatchStream::new(f.wake.subscribe())
         .take_until(async move {
             let _ = cut.changed().await;
@@ -580,8 +553,7 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
         .flat_map(move |_| {
             let _ = &link;
             let mut floor = fake.floor.lock().unwrap();
-            let (state, pending, now_wanted) =
-                (floor.state.clone(), floor.inbox.len(), wanted(&floor));
+            let (state, pending) = (floor.state.clone(), floor.inbox.len());
             let mut frames = Vec::new();
             let mut emit = |name, data: Value| {
                 frames.push(Ok::<_, Infallible>(
@@ -595,14 +567,11 @@ async fn wake(State(f): State<Fake>) -> impl IntoResponse {
                     emit("state".into(), json!({"state": state}));
                     floor.wake_baseline_sent |= last.0.is_none();
                 }
-                if last.2 != now_wanted {
-                    emit("wanted".into(), now_wanted.clone());
-                }
                 if last.1 != pending && pending > 0 {
                     emit("inbox".into(), json!({"pending": pending}));
                 }
             }
-            last = (Some(state), pending, now_wanted);
+            last = (Some(state), pending);
             futures::stream::iter(frames)
         });
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(1)))
