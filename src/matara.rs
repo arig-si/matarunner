@@ -529,13 +529,14 @@ impl Matara {
 
     pub async fn approval_diagnostic(
         &self,
+        run: i64,
         request_id: Uuid,
         tool_name: &str,
     ) -> Result<(), ApprovalError> {
         approval_response(
             self.http
                 .put(format!("{}/approval-diagnostics/{request_id}", self.base))
-                .json(&serde_json::json!({"tool_name": tool_name})),
+                .json(&serde_json::json!({"run": run, "tool_name": tool_name})),
             "report an unsupported approval request",
         )
         .await
@@ -555,19 +556,20 @@ impl Matara {
         .await
     }
 
-    pub async fn read_approval(&self, id: Uuid) -> Result<ApprovalRecord, ApprovalError> {
+    pub async fn read_approval(&self, run: i64, id: Uuid) -> Result<ApprovalRecord, ApprovalError> {
         approval_data(
             self.http
-                .get(format!("{}/approval-requests/{id}", self.base)),
+                .get(format!("{}/approval-requests/{id}?run={run}", self.base)),
             "read the approval request",
         )
         .await
     }
 
-    pub async fn close_approval(&self, id: Uuid) -> Result<(), ApprovalError> {
+    pub async fn close_approval(&self, run: i64, id: Uuid) -> Result<(), ApprovalError> {
         approval_response(
             self.http
-                .put(format!("{}/approval-requests/{id}/close", self.base)),
+                .put(format!("{}/approval-requests/{id}/close", self.base))
+                .json(&serde_json::json!({"run": run})),
             "close the approval request",
         )
         .await

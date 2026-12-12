@@ -10,7 +10,7 @@ use agent_client_protocol::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Sse, sse::Event},
     routing::{get, post, put},
@@ -49,6 +49,7 @@ fn record(id: Uuid, answered: bool) -> Json<Value> {
 }
 
 async fn raise(State(floor): State<Arc<Floor>>, Json(body): Json<Value>) -> impl IntoResponse {
+    assert_eq!(body["run"], 4);
     if body["tool_name"] == "held" {
         assert_eq!(body["offered_actions"], json!(["allow_once", "reject"]));
         return (StatusCode::CREATED, record(HELD, false)).into_response();
@@ -75,7 +76,7 @@ async fn diagnose(
     Json(body): Json<Value>,
 ) -> StatusCode {
     {
-        assert_eq!(body, json!({"tool_name": "unsupported"}));
+        assert_eq!(body, json!({"run": 4, "tool_name": "unsupported"}));
         let mut original = floor.diagnostic.lock().unwrap();
         let Some(original) = original.as_ref() else {
             *original = Some((id, body));
@@ -126,7 +127,10 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
             .route(
                 "/approval-requests/{id}",
                 get(
-                    async |State(floor): State<Arc<Floor>>, Path(id): Path<Uuid>| {
+                    async |State(floor): State<Arc<Floor>>,
+                           Path(id): Path<Uuid>,
+                           RawQuery(query): RawQuery| {
+                        assert_eq!(query.as_deref(), Some("run=4"));
                         assert_eq!(id, HELD, "cancelled callback must never read a decision");
                         floor.read_held.notify_one();
                         record(id, floor.answered.load(Ordering::SeqCst))
@@ -136,7 +140,10 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
             .route(
                 "/approval-requests/{id}/close",
                 put(
-                    async |State(floor): State<Arc<Floor>>, Path(id): Path<Uuid>| {
+                    async |State(floor): State<Arc<Floor>>,
+                           Path(id): Path<Uuid>,
+                           Json(body): Json<Value>| {
+                        assert_eq!(body, json!({"run": 4}));
                         assert_eq!(id, LOST);
                         floor.closed_lost.notify_one();
                         record(id, false)
