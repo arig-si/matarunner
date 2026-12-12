@@ -829,7 +829,7 @@ mod tests {
                     reader.read_exact(&mut body).unwrap();
                     assert_eq!(
                         request.split_whitespace().nth(1),
-                        Some("/rest/v1/items/item/transcript")
+                        Some("/runtime/v1/runner/transcript")
                     );
                     let report: Value = serde_json::from_slice(&body).unwrap();
                     let body = report["jsonl"].as_str().unwrap().as_bytes().to_vec();

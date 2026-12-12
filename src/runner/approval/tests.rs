@@ -111,17 +111,17 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let floor = Arc::new(Floor::default());
         let (wake_tx, wake) = watch::channel(0_u64);
+        let wakes = Router::new().route(
+            "/wake",
+            get(move || async move {
+                Sse::new(WatchStream::new(wake).map(|revision| {
+                    Event::default()
+                        .event("approval_changed")
+                        .json_data(json!({"revision": revision}))
+                }))
+            }),
+        );
         let routes = Router::new()
-            .route(
-                "/wake",
-                get(move || async move {
-                    Sse::new(WatchStream::new(wake).map(|revision| {
-                        Event::default()
-                            .event("approval_changed")
-                            .json_data(json!({"revision": revision}))
-                    }))
-                }),
-            )
             .route("/approval-requests", post(raise))
             .route("/approval-diagnostics/{id}", put(diagnose))
             .route(
@@ -167,7 +167,9 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
                 ),
             )
             .with_state(floor.clone());
-        let server = Router::new().nest("/rest/v1/items/item", routes);
+        let server = Router::new()
+            .nest("/runtime/v1/runner", routes)
+            .merge(Router::new().nest("/rest/v1/items/item", wakes));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });

@@ -74,7 +74,7 @@ impl Status {
         }
     }
 
-    /// Matara's `PUT /rest/v1/items/{id}/session` body.
+    /// Matara's `PUT /runtime/v1/runner/session` body.
     pub fn body(&self, run: i64) -> Value {
         let mut b = Map::new();
         b.insert("status".into(), json!(self.name()));
