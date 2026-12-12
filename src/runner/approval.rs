@@ -347,7 +347,12 @@ impl Owner {
         let request_id = Uuid::new_v4();
         // A prompt can end immediately after a refusal. Save its diagnostic first
         // while the same approval owner is still live.
-        if let Err(error) = retry(|| self.floor.approval_diagnostic(request_id, tool_name)).await {
+        if let Err(error) = retry(|| {
+            self.floor
+                .approval_diagnostic(self.key.run, request_id, tool_name)
+        })
+        .await
+        {
             self.operation_failed(error);
         }
         !self.stopped.is_cancelled()
@@ -377,6 +382,7 @@ impl Owner {
                 actions,
             } = approval;
             let body = json!({
+                "run": self.key.run,
                 "request_id": Uuid::new_v4(),
                 "tool_name": tool_name,
                 "title": title,
@@ -467,7 +473,7 @@ impl Owner {
     async fn withdraw(&self, id: Uuid) {
         if let Some(Err(error)) = self
             .stopped
-            .run_until_cancelled(retry(|| self.floor.close_approval(id)))
+            .run_until_cancelled(retry(|| self.floor.close_approval(self.key.run, id)))
             .await
         {
             self.operation_failed(error);
@@ -484,7 +490,7 @@ impl Owner {
         let mut backoff = FIRST_BACKOFF;
         let mut watching = true;
         loop {
-            let after = match self.floor.read_approval(id).await {
+            let after = match self.floor.read_approval(self.key.run, id).await {
                 Ok(record) if record.id == id && record.run == self.key.run => {
                     match record.state.as_str() {
                         "waiting" => {
