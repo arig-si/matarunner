@@ -1,0 +1,15 @@
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  common-pr-checks:
+    uses: arig-si/.github/.github/workflows/common-pr-checks.yml@main
