@@ -1222,7 +1222,7 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
             .iter()
             .filter(|b| b.agent_reads == 0)
             .all(|b| b.body == json!({"run": 3})),
-        "assigned run before /agent is read: {beats:?}"
+        "assigned run before /work-item is read: {beats:?}"
     );
     let known: Vec<_> = beats.iter().filter(|b| b.reports > 0).collect();
     assert!(

@@ -68,7 +68,7 @@ pub struct Floor {
     pub push_back_round: u64,
     pub amend_after: Duration,
     pub child_push_back: Option<String>,
-    /// What `/rest/v1/stations/{STATION}/setup` answers, and each Skill's archive by name.
+    /// What `/runtime/v1/runner/setup` answers, and each Skill's archive by name.
     pub setup: Value,
     pub archives: std::collections::HashMap<String, Vec<u8>>,
     /// How long each Skill archive takes to be served: a slow preparation.
@@ -77,7 +77,7 @@ pub struct Floor {
     pub archive_served_at: Option<std::time::Instant>,
     /// The setup and archive requests, in order.
     pub fetched: Vec<String>,
-    /// `actual.run` shown by the agent read and checked on Session reports.
+    /// `actual.run` shown by the Work Item read and checked on Session reports.
     pub run: Option<i64>,
     /// Each session report taken, in order.
     pub sessions: Vec<Value>,
@@ -87,16 +87,16 @@ pub struct Floor {
     pub session_down: bool,
     /// Answer every `PUT /session` with this status and a problem body, as Matara's 422.
     pub refuse_sessions_with: Option<u16>,
-    /// Answer `/agent` with 502 after the first turn is filed, until the test restores reads.
+    /// Answer `/work-item` with 502 after the first turn is filed, until the test restores reads.
     pub agent_down_while_waiting: bool,
     pub refused_agent_reads: Vec<Instant>,
     /// The wake streams open now.
     pub wake_open: usize,
     /// Whether a wake stream has emitted its initial state.
     pub wake_baseline_sent: bool,
-    /// How many times `/agent` was read.
+    /// How many times `/work-item` was read.
     pub agent_reads: usize,
-    /// Signal once the next successful `/agent` response is captured, then wait to release it.
+    /// Signal once the next successful `/work-item` response is captured, then wait to release it.
     pub hold_agent_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// Each heartbeat that arrived, answered or not.
     pub heartbeats: Vec<Beat>,
@@ -113,7 +113,7 @@ pub struct Floor {
 pub struct Beat {
     pub at: std::time::Instant,
     pub body: Value,
-    /// `/agent` reads before it.
+    /// `/work-item` reads before it.
     pub agent_reads: usize,
     /// Spend Reports filed before it: turns ended.
     pub turns_ended: usize,
@@ -342,15 +342,15 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
             &format!("/work_items/{ITEM}/extensions/com.example.fixture/session"),
             get(|| async { "extension-ready" }),
         )
-        .route(&format!("/rest/v1/items/{ITEM}/agent"), get(agent))
+        .route("/runtime/v1/runner/work-item", get(agent))
         .route(&format!("/rest/v1/items/{ITEM}/wake"), get(wake))
         .route(&format!("/rest/v1/items/{ITEM}/spend"), post(usage))
         .route("/runtime/v1/runner/parked", put(parked))
         .route("/runtime/v1/runner/session", put(session))
         .route("/runtime/v1/runner/heartbeat", put(heartbeat))
         .route("/runtime/v1/runner/transcript", post(transcript))
-        .route(&format!("/rest/v1/stations/{STATION}/setup"), get(setup))
-        .route("/rest/v1/revisions/rev-1/skills/{name}", get(archive))
+        .route("/runtime/v1/runner/setup", get(setup))
+        .route("/runtime/v1/runner/skills/{name}", get(archive))
         .route(
             &format!("/rest/v1/items/{ITEM}/attachments/{FILE_DIGEST}"),
             get(|| async { "hi" }),

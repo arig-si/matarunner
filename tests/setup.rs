@@ -613,7 +613,7 @@ async fn beats_while_a_slow_skill_is_prepared_before_it_reads_the_work_item() {
         early
             .iter()
             .all(|b| b.agent_reads == 0 && b.body == json!({"run": 1})),
-        "before /agent is read, the assigned run: {early:?}"
+        "before /work-item is read, the assigned run: {early:?}"
     );
     let out = exit(child, Duration::from_secs(30)).await;
     assert!(out.status.success(), "{}", log(&out));
