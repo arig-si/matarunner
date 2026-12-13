@@ -77,7 +77,7 @@ pub struct Floor {
     pub archive_served_at: Option<std::time::Instant>,
     /// The setup and archive requests, in order.
     pub fetched: Vec<String>,
-    /// `actual.run` shown by the Work Item read and checked on Session reports.
+    /// The current Run; a session report from an older one is refused.
     pub run: Option<i64>,
     /// Each session report taken, in order.
     pub sessions: Vec<Value>,
@@ -392,18 +392,6 @@ async fn work_item(State(f): State<Fake>) -> Response {
         a["pending"] = json!(floor.inbox.len());
         a["request"] = json!(floor.request);
         a["push_back_round"] = json!(floor.push_back_round);
-        a["actual"] = match floor.run {
-            Some(run) => {
-                json!({"value": "running", "run": run, "crashes": 0, "since": "2026-11-26T10:00:00Z"})
-            }
-            None => Value::Null,
-        };
-        a["session"] = floor
-            .sessions
-            .last()
-            .cloned()
-            .map(public_session)
-            .unwrap_or(Value::Null);
         floor.hold_work_item_read.take()
     };
     if let Some((captured, release)) = hold {
