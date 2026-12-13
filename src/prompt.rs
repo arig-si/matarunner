@@ -1,12 +1,12 @@
 use std::fmt::Write;
 
-use crate::matara::Agent;
+use crate::matara::WorkItem;
 
 pub const TOOLS_SERVER: &str = "matara";
 
 pub const RESUME_INTERRUPTED: &str = "The runner restarted before it recorded the end of your last turn. Check the current Work Item and inbox, then continue from where you stopped. Do not repeat actions already done.";
 
-pub fn system(a: &Agent) -> String {
+pub fn system(a: &WorkItem) -> String {
     let st = &a.station;
     let mut s = format!("You are the Station Worker of the Station {}", st.name);
     if let Some(t) = st.title.as_deref().filter(|t| !t.is_empty()) {
@@ -65,7 +65,7 @@ pub fn system(a: &Agent) -> String {
 }
 
 /// The item's inputs for the Station, led by a blank line; empty when it has none.
-pub fn inputs(a: &Agent) -> String {
+pub fn inputs(a: &WorkItem) -> String {
     if a.attachments.is_empty() {
         return String::new();
     }
@@ -90,11 +90,11 @@ pub fn inputs(a: &Agent) -> String {
 }
 
 /// The first turn of an item that is not in handoff: its request, then its inputs.
-pub fn first_turn(a: &Agent) -> String {
+pub fn first_turn(a: &WorkItem) -> String {
     format!("{}{}", a.request, inputs(a))
 }
 
-pub fn handoff(a: &Agent) -> String {
+pub fn handoff(a: &WorkItem) -> String {
     let rounds = match a.rounds_left() {
         0 => "You have no rounds of push back left: commit to it.".to_owned(),
         1 => "You have 1 round of push back.".to_owned(),
@@ -138,8 +138,8 @@ mod tests {
     use super::*;
     use crate::matara::{Attachment, Station, Target, TargetProfile};
 
-    fn agent() -> Agent {
-        Agent {
+    fn work_item() -> WorkItem {
+        WorkItem {
             work_item_id: "w".into(),
             order_id: "o".into(),
             floor_id: "f".into(),
@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn frames_the_station_and_ends_with_its_own_prompt() {
-        let s = system(&agent());
+        let s = system(&work_item());
         assert!(s.starts_with("You are the Station Worker of the Station alpha (Lead)"));
         assert!(s.contains("Your job: Plans the work"));
         assert!(s.contains(
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn station_prompts_explain_asks_and_their_use_during_handoff() {
-        let a = agent();
+        let a = work_item();
         let s = system(&a);
         assert!(s.contains("An Ask can be a question or a direction"));
         assert!(s.contains("stays open until it is answered"));
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn hands_off_the_item_with_the_rounds_left() {
-        let mut a = agent();
+        let mut a = work_item();
         a.state = "in_handoff".into();
         a.acceptance = Some("It is planned".into());
         let h = handoff(&a);
@@ -234,8 +234,8 @@ mod tests {
         assert!(!h.contains("pass inputs on"), "{h}");
     }
 
-    fn with_inputs() -> Agent {
-        let mut a = agent();
+    fn with_inputs() -> WorkItem {
+        let mut a = work_item();
         a.attachments = vec![
             Attachment {
                 label: "Spec".into(),
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn the_first_turn_is_the_request_and_then_the_inputs() {
-        assert_eq!(first_turn(&agent()), "r");
+        assert_eq!(first_turn(&work_item()), "r");
         let t = first_turn(&with_inputs());
         assert!(t.starts_with("r\n\nInputs attached to this item"), "{t}");
         assert!(t.contains(

@@ -123,7 +123,7 @@ pub struct Attachment {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct Agent {
+pub struct WorkItem {
     pub work_item_id: String,
     pub order_id: String,
     pub floor_id: String,
@@ -154,7 +154,7 @@ pub struct Agent {
     pub stations: Vec<Target>,
 }
 
-impl Agent {
+impl WorkItem {
     pub fn out_of_budget(&self) -> bool {
         self.state == "paused"
     }
@@ -438,22 +438,22 @@ impl Matara {
         self.http.clone()
     }
 
-    pub async fn agent(&self) -> Result<Agent, String> {
-        let agent: Agent = data(
+    pub async fn work_item(&self) -> Result<WorkItem, String> {
+        let work_item: WorkItem = data(
             self.http
                 .get(format!("{}/work-item", self.runner))
                 .timeout(Duration::from_secs(60)),
             "describe the Work Item",
         )
         .await?;
-        if agent.work_item_id != self.item {
+        if work_item.work_item_id != self.item {
             return Err("Matara Work Item view names a different Work Item".into());
         }
-        Ok(agent)
+        Ok(work_item)
     }
 
-    pub async fn localize_files(&self, agent: &mut Agent, dir: &Path) -> Result<(), String> {
-        for attachment in &mut agent.attachments {
+    pub async fn localize_files(&self, work_item: &mut WorkItem, dir: &Path) -> Result<(), String> {
+        for attachment in &mut work_item.attachments {
             let Some(digest) = &attachment.sha256 else {
                 continue;
             };
@@ -940,7 +940,7 @@ mod tests {
 
     #[test]
     fn reads_the_handoff_fields() {
-        let a: Agent = serde_json::from_value(serde_json::json!({
+        let a: WorkItem = serde_json::from_value(serde_json::json!({
             "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
             "handoff_rounds": 2, "push_back_round": 1, "commitment": null, "extra": true,
             "station": {"id": "s", "name": "n", "setup": null}
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn is_out_of_budget_only_while_paused() {
-        let at = |state: &str| -> Agent {
+        let at = |state: &str| -> WorkItem {
             serde_json::from_value(serde_json::json!({
                 "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
                 "station": {"id": "s", "name": "n", "setup": null}
@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn reads_the_attachments() {
-        let a: Agent = serde_json::from_value(serde_json::json!({
+        let a: WorkItem = serde_json::from_value(serde_json::json!({
             "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": "in_work", "pending": 0,
             "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://matara.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
             "station": {"id": "s", "name": "n", "setup": null}
@@ -989,7 +989,7 @@ mod tests {
 
     #[test]
     fn is_done_only_once_accepted_or_cancelled() {
-        let at = |state: &str| -> Agent {
+        let at = |state: &str| -> WorkItem {
             serde_json::from_value(serde_json::json!({
                 "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
                 "station": {"id": "s", "name": "n", "setup": null, "title": null, "job": null, "prompt": null}

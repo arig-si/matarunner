@@ -88,16 +88,16 @@ pub struct Floor {
     /// Answer every `PUT /session` with this status and a problem body, as Matara's 422.
     pub refuse_sessions_with: Option<u16>,
     /// Answer `/work-item` with 502 after the first turn is filed, until the test restores reads.
-    pub agent_down_while_waiting: bool,
-    pub refused_agent_reads: Vec<Instant>,
+    pub work_item_down_while_waiting: bool,
+    pub refused_work_item_reads: Vec<Instant>,
     /// The wake streams open now.
     pub wake_open: usize,
     /// Whether a wake stream has emitted its initial state.
     pub wake_baseline_sent: bool,
     /// How many times `/work-item` was read.
-    pub agent_reads: usize,
+    pub work_item_reads: usize,
     /// Signal once the next successful `/work-item` response is captured, then wait to release it.
-    pub hold_agent_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pub hold_work_item_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// Each heartbeat that arrived, answered or not.
     pub heartbeats: Vec<Beat>,
     /// Answer `PUT /heartbeat` with this status and a problem body, as a Matara instance that
@@ -114,7 +114,7 @@ pub struct Beat {
     pub at: std::time::Instant,
     pub body: Value,
     /// `/work-item` reads before it.
-    pub agent_reads: usize,
+    pub work_item_reads: usize,
     /// Spend Reports filed before it: turns ended.
     pub turns_ended: usize,
     /// Session reports taken before it.
@@ -127,7 +127,7 @@ pub struct Fake {
     wake: Arc<watch::Sender<u64>>,
     /// Bumped to end every open wake stream from Matara's side.
     cut: Arc<watch::Sender<u64>>,
-    agent: Arc<Value>,
+    work_item: Arc<Value>,
 }
 
 /// An open wake stream: counted while it is served.
@@ -272,7 +272,7 @@ impl Fake {
     }
 }
 
-pub fn agent_json(request: &str) -> Value {
+pub fn work_item_json(request: &str) -> Value {
     json!({
         "work_item_id": ITEM,
         "floor_id": "floor-1", "floor_name": "Floor One", "revision_id": "rev-1", "revision_number": 12, "order_id": "order-1",
@@ -301,7 +301,7 @@ pub async fn start(request: &str) -> (Fake, String) {
 }
 
 pub async fn start_with(request: &str, result_after: Duration) -> (Fake, String) {
-    start_as(agent_json(request), result_after).await
+    start_as(work_item_json(request), result_after).await
 }
 
 pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, String) {
@@ -322,7 +322,7 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
         })),
         wake: Arc::new(watch::channel(0).0),
         cut: Arc::new(watch::channel(0).0),
-        agent: Arc::new(assignment),
+        work_item: Arc::new(assignment),
     };
     let tools_fake = fake.clone();
     let mcp = StreamableHttpService::new(
@@ -342,7 +342,7 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
             &format!("/work_items/{ITEM}/extensions/com.example.fixture/session"),
             get(|| async { "extension-ready" }),
         )
-        .route("/runtime/v1/runner/work-item", get(agent))
+        .route("/runtime/v1/runner/work-item", get(work_item))
         .route(&format!("/rest/v1/items/{ITEM}/wake"), get(wake))
         .route(&format!("/rest/v1/items/{ITEM}/spend"), post(usage))
         .route("/runtime/v1/runner/parked", put(parked))
@@ -375,13 +375,13 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
     (fake, url)
 }
 
-async fn agent(State(f): State<Fake>) -> Response {
-    let mut a = (*f.agent).clone();
+async fn work_item(State(f): State<Fake>) -> Response {
+    let mut a = (*f.work_item).clone();
     let hold = {
         let mut floor = f.floor.lock().unwrap();
-        floor.agent_reads += 1;
-        if floor.agent_down_while_waiting && !floor.usage.is_empty() {
-            floor.refused_agent_reads.push(Instant::now());
+        floor.work_item_reads += 1;
+        if floor.work_item_down_while_waiting && !floor.usage.is_empty() {
+            floor.refused_work_item_reads.push(Instant::now());
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 Json(json!({"errors":{"detail": "Matara is down"}})),
@@ -404,7 +404,7 @@ async fn agent(State(f): State<Fake>) -> Response {
             .cloned()
             .map(public_session)
             .unwrap_or(Value::Null);
-        floor.hold_agent_read.take()
+        floor.hold_work_item_read.take()
     };
     if let Some((captured, release)) = hold {
         captured.send(()).unwrap();
@@ -458,7 +458,7 @@ async fn heartbeat(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let beat = Beat {
         at: std::time::Instant::now(),
         body,
-        agent_reads: floor.agent_reads,
+        work_item_reads: floor.work_item_reads,
         turns_ended: floor.usage.len(),
         reports: floor.sessions.len(),
     };

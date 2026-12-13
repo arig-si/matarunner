@@ -574,7 +574,7 @@ async fn rereads_a_runnable_snapshot_when_a_pause_wake_arrives_during_the_read()
     let (fake, record, mut child) = start_parked_runner(WAKE_TEST_POLL_SECONDS).await;
     let (captured, reading) = oneshot::channel();
     let (release, reply) = oneshot::channel();
-    fake.floor.lock().unwrap().hold_agent_read = Some((captured, reply));
+    fake.floor.lock().unwrap().hold_work_item_read = Some((captured, reply));
     fake.arrive("Entry in the runnable snapshot");
     tokio::time::timeout(Duration::from_secs(10), reading)
         .await
@@ -597,11 +597,11 @@ async fn rereads_a_runnable_snapshot_when_a_pause_wake_arrives_during_the_read()
     .await
     .expect("the runner did not receive the second inbox event");
     child.stderr = Some(stderr.into_inner().into_inner());
-    let stale_read = fake.floor.lock().unwrap().agent_reads;
+    let stale_read = fake.floor.lock().unwrap().work_item_reads;
     release.send(()).unwrap();
 
     repark_without_prompt(&fake, &record, 2, "rechecking the stale runnable read").await;
-    assert!(fake.floor.lock().unwrap().agent_reads > stale_read);
+    assert!(fake.floor.lock().unwrap().work_item_reads > stale_read);
     fake.accept();
     let out = exit(child, Duration::from_secs(10)).await;
     assert!(out.status.success(), "{}", log(&out));
@@ -954,7 +954,7 @@ async fn presents_its_secret_and_fails_with_a_wrong_one() {
 }
 
 fn with_inputs(request: &str) -> Value {
-    let mut a = support::agent_json(request);
+    let mut a = support::work_item_json(request);
     a["attachments"] = json!([
         {"label": "Spec", "size": 2, "sha256": support::FILE_DIGEST, "url": format!("/rest/v1/items/{ITEM}/attachments/{}", support::FILE_DIGEST)},
         {"label": "Docs", "size": null, "url": "https://example.com/docs"}
@@ -1220,7 +1220,7 @@ async fn beats_with_its_run_through_a_long_turn_until_it_exits() {
     assert!(
         beats
             .iter()
-            .filter(|b| b.agent_reads == 0)
+            .filter(|b| b.work_item_reads == 0)
             .all(|b| b.body == json!({"run": 3})),
         "assigned run before /work-item is read: {beats:?}"
     );
@@ -1440,7 +1440,7 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
     {
         let mut f = fake.floor.lock().unwrap();
         f.accept_on_return = true;
-        f.agent_down_while_waiting = true;
+        f.work_item_down_while_waiting = true;
     }
     let mut options = Options::new(SECRET);
     options.fail_turns = vec!["API Error: Request rejected (429) (reset after 3s)".into()];
@@ -1453,18 +1453,23 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
     );
     until("the model limit is reported and a read fails", || {
         fake.statuses().iter().any(|status| status == "waiting")
-            && !fake.floor.lock().unwrap().refused_agent_reads.is_empty()
+            && !fake
+                .floor
+                .lock()
+                .unwrap()
+                .refused_work_item_reads
+                .is_empty()
     })
     .await;
     // The deadline was set before the Waiting report. The runner adds a second
     // to the advertised 3s reset. Require two further 502s after that full interval.
     tokio::time::sleep(Duration::from_secs(4)).await;
-    let refused = fake.floor.lock().unwrap().refused_agent_reads.len();
+    let refused = fake.floor.lock().unwrap().refused_work_item_reads.len();
     until(
         "two reads fail after the retry is due or the retry starts",
         || {
             record.of("prompt").len() > 1
-                || fake.floor.lock().unwrap().refused_agent_reads.len() >= refused + 2
+                || fake.floor.lock().unwrap().refused_work_item_reads.len() >= refused + 2
         },
     )
     .await;
@@ -1478,7 +1483,7 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
 
     {
         let mut floor = fake.floor.lock().unwrap();
-        let failed = &floor.refused_agent_reads;
+        let failed = &floor.refused_work_item_reads;
         assert!(
             failed[refused + 1] - failed[refused] >= Duration::from_millis(500),
             "due retry must wait between failed reads"
@@ -1493,7 +1498,7 @@ async fn keeps_waiting_when_the_work_item_cannot_be_read_during_the_wait() {
         );
         // Restore reads as paused. Let the next poll discover recovery.
         floor.state = "paused".into();
-        floor.agent_down_while_waiting = false;
+        floor.work_item_down_while_waiting = false;
     }
     repark_without_prompt(
         &fake,
