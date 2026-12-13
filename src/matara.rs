@@ -238,7 +238,7 @@ pub struct Matara {
     http: reqwest::Client,
     root: String,
     item: String,
-    base: String,
+    worker: String,
     runner: String,
     run: Arc<AtomicI64>,
 }
@@ -398,7 +398,7 @@ impl Matara {
         Ok(Self {
             http,
             root: root.to_owned(),
-            base: format!("{root}/rest/v1/items/{item}"),
+            worker: format!("{root}/worker/v1"),
             runner: format!("{root}/runtime/v1/runner"),
             item,
             run: Arc::new(AtomicI64::new(run)),
@@ -415,7 +415,7 @@ impl Matara {
     }
 
     pub fn mcp_url(&self) -> String {
-        format!("{}/work_items/{}/mcp", self.root, self.item)
+        format!("{}/mcp", self.worker)
     }
 
     pub fn mcp_servers(&self, station: &Station) -> Result<McpServers, String> {
@@ -429,7 +429,10 @@ impl Matara {
                     "Matara sent a reserved or duplicate Station MCP name: {name}"
                 ));
             }
-            external.insert(name.to_owned(), format!("{matara}/{name}"));
+            external.insert(
+                name.to_owned(),
+                format!("{}/work_items/{}/mcp/{name}", self.root, self.item),
+            );
         }
         Ok(McpServers { matara, external })
     }
@@ -457,7 +460,7 @@ impl Matara {
             let Some(digest) = &attachment.sha256 else {
                 continue;
             };
-            let path = format!("/rest/v1/items/{}/attachments/{digest}", self.item);
+            let path = format!("/worker/v1/attachments/{digest}");
             if digest.len() != 64
                 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
                 || attachment.url != path
@@ -597,7 +600,7 @@ impl Matara {
         });
         data(
             self.http
-                .post(format!("{}/spend", self.base))
+                .post(format!("{}/spend", self.worker))
                 .timeout(Duration::from_secs(60))
                 .json(&body),
             "file the Spend Report",
@@ -692,7 +695,7 @@ impl Matara {
     ) -> Result<bool, String> {
         let opening = self
             .http
-            .get(format!("{}/wake", self.base))
+            .get(format!("{}/wake", self.runner))
             .header(ACCEPT, "text/event-stream")
             .send();
         let r = tokio::time::timeout(WAKE_STREAM_IDLE, opening)

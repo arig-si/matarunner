@@ -167,9 +167,7 @@ async fn holds_concurrent_requests_and_withdraws_a_lost_callback_after_retry() {
                 ),
             )
             .with_state(floor.clone());
-        let server = Router::new()
-            .nest("/runtime/v1/runner", routes)
-            .merge(Router::new().nest("/rest/v1/items/item", wakes));
+        let server = Router::new().nest("/runtime/v1/runner", routes.merge(wakes));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });

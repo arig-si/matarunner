@@ -363,7 +363,7 @@ mod tests {
 
     fn servers() -> McpServers {
         McpServers {
-            matara: "http://matara.example/work_items/w/mcp".into(),
+            matara: "http://matara.example/worker/v1/mcp".into(),
             external: BTreeMap::new(),
         }
     }
@@ -498,7 +498,7 @@ mod tests {
         const MATARA: &str = concat!(
             "[mcp_servers.\"matara\"]\n",
             "bearer_token_env_var = \"MATARA_TOKEN\"\n",
-            "url = \"http://matara.example/work_items/w/mcp\"\n",
+            "url = \"http://matara.example/worker/v1/mcp\"\n",
             "default_tools_approval_mode = \"approve\"\n",
         );
         let servers = servers();
@@ -530,9 +530,10 @@ mod tests {
     #[test]
     fn only_accepts_native_approvals_for_declared_external_servers() {
         let mut servers = servers();
-        servers
-            .external
-            .insert("crm".into(), format!("{}/crm", servers.matara));
+        servers.external.insert(
+            "crm".into(),
+            "http://matara.example/work_items/w/mcp/crm".into(),
+        );
         for (setting, field) in [
             (
                 json!({"mcp_servers": {"crm": {"command": "fixture"}}}),

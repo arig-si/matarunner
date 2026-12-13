@@ -956,7 +956,7 @@ async fn presents_its_secret_and_fails_with_a_wrong_one() {
 fn with_inputs(request: &str) -> Value {
     let mut a = support::work_item_json(request);
     a["attachments"] = json!([
-        {"label": "Spec", "size": 2, "sha256": support::FILE_DIGEST, "url": format!("/rest/v1/items/{ITEM}/attachments/{}", support::FILE_DIGEST)},
+        {"label": "Spec", "size": 2, "sha256": support::FILE_DIGEST, "url": format!("/worker/v1/attachments/{}", support::FILE_DIGEST)},
         {"label": "Docs", "size": null, "url": "https://example.com/docs"}
     ]);
     a
