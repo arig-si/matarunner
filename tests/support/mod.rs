@@ -332,7 +332,7 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
     );
     let app = Router::new()
         .route(
-            &format!("/work_items/{ITEM}/mcp"),
+            "/worker/v1/mcp",
             any(move |req: Request| {
                 let mcp = mcp.clone();
                 async move { mcp.handle(req).await.map(Body::new) }
@@ -343,8 +343,8 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
             get(|| async { "extension-ready" }),
         )
         .route("/runtime/v1/runner/work-item", get(work_item))
-        .route(&format!("/rest/v1/items/{ITEM}/wake"), get(wake))
-        .route(&format!("/rest/v1/items/{ITEM}/spend"), post(usage))
+        .route("/runtime/v1/runner/wake", get(wake))
+        .route("/worker/v1/spend", post(usage))
         .route("/runtime/v1/runner/parked", put(parked))
         .route("/runtime/v1/runner/session", put(session))
         .route("/runtime/v1/runner/heartbeat", put(heartbeat))
@@ -352,7 +352,7 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
         .route("/runtime/v1/runner/setup", get(setup))
         .route("/runtime/v1/runner/skills/{name}", get(archive))
         .route(
-            &format!("/rest/v1/items/{ITEM}/attachments/{FILE_DIGEST}"),
+            &format!("/worker/v1/attachments/{FILE_DIGEST}"),
             get(|| async { "hi" }),
         )
         .layer(axum::middleware::from_fn(

@@ -364,7 +364,7 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
     assert_eq!(
         session["mcp_servers"],
         json!([
-            {"type": "http", "name": "matara", "url": format!("{floor_url}/work_items/{ITEM}/mcp"), "headers": bearer},
+            {"type": "http", "name": "matara", "url": format!("{floor_url}/worker/v1/mcp"), "headers": bearer},
             {"type": "http", "name": "crm", "url": format!("{floor_url}/work_items/{ITEM}/mcp/crm"), "headers": bearer}
         ])
     );
@@ -432,9 +432,10 @@ async fn gives_codex_declared_mcp_servers_in_its_item_config() {
 
     let config =
         std::fs::read_to_string(home.join("codex").join(ITEM).join("config.toml")).unwrap();
+    let matara = format!("{floor_url}/worker/v1/mcp");
     let base = format!("{floor_url}/work_items/{ITEM}/mcp");
     for (name, url, mode) in [
-        ("matara", base.clone(), Some("approve")),
+        ("matara", matara, Some("approve")),
         ("crm", format!("{base}/crm"), Some("writes")),
         ("inventory", format!("{base}/inventory"), None),
     ] {
