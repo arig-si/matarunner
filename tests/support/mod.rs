@@ -345,13 +345,10 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
         .route(&format!("/rest/v1/items/{ITEM}/agent"), get(agent))
         .route(&format!("/rest/v1/items/{ITEM}/wake"), get(wake))
         .route(&format!("/rest/v1/items/{ITEM}/spend"), post(usage))
-        .route(&format!("/rest/v1/items/{ITEM}/parked"), put(parked))
-        .route(&format!("/rest/v1/items/{ITEM}/session"), put(session))
-        .route(&format!("/rest/v1/items/{ITEM}/heartbeat"), put(heartbeat))
-        .route(
-            &format!("/rest/v1/items/{ITEM}/transcript"),
-            post(transcript),
-        )
+        .route("/runtime/v1/runner/parked", put(parked))
+        .route("/runtime/v1/runner/session", put(session))
+        .route("/runtime/v1/runner/heartbeat", put(heartbeat))
+        .route("/runtime/v1/runner/transcript", post(transcript))
         .route(&format!("/rest/v1/stations/{STATION}/setup"), get(setup))
         .route("/rest/v1/revisions/rev-1/skills/{name}", get(archive))
         .route(
@@ -416,7 +413,7 @@ async fn agent(State(f): State<Fake>) -> Response {
     Json(json!({"data": a})).into_response()
 }
 
-/// Matara `PUT /rest/v1/items/{id}/session`.
+/// Matara `PUT /runtime/v1/runner/session`.
 async fn session(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let refuse = |floor: &mut Floor, status: u16, body: Value| {
@@ -455,7 +452,7 @@ fn public_session(mut report: Value) -> Value {
     report
 }
 
-/// Matara `PUT /rest/v1/items/{id}/heartbeat`.
+/// Matara `PUT /runtime/v1/runner/heartbeat`.
 async fn heartbeat(State(f): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut floor = f.floor.lock().unwrap();
     let beat = Beat {

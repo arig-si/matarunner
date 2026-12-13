@@ -239,6 +239,7 @@ pub struct Matara {
     root: String,
     item: String,
     base: String,
+    reports: String,
     run: Arc<AtomicI64>,
 }
 
@@ -404,6 +405,7 @@ impl Matara {
             http,
             root: root.to_owned(),
             base: format!("{root}/rest/v1/items/{item}"),
+            reports: format!("{root}/runtime/v1/runner"),
             item,
             run: Arc::new(AtomicI64::new(run)),
         })
@@ -506,7 +508,7 @@ impl Matara {
     pub async fn parked(&self) -> Result<(), String> {
         let response = self
             .http
-            .put(format!("{}/parked", self.base))
+            .put(format!("{}/parked", self.reports))
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -518,7 +520,7 @@ impl Matara {
     pub async fn session(&self, body: &serde_json::Value) -> Result<(), ReportError> {
         report(
             self.http
-                .put(format!("{}/session", self.base))
+                .put(format!("{}/session", self.reports))
                 .timeout(Duration::from_secs(40))
                 .json(body),
             "record the Session",
@@ -535,7 +537,10 @@ impl Matara {
     ) -> Result<(), ApprovalError> {
         approval_response(
             self.http
-                .put(format!("{}/approval-diagnostics/{request_id}", self.base))
+                .put(format!(
+                    "{}/approval-diagnostics/{request_id}",
+                    self.reports
+                ))
                 .json(&serde_json::json!({"run": run, "tool_name": tool_name})),
             "report an unsupported approval request",
         )
@@ -549,7 +554,7 @@ impl Matara {
     ) -> Result<ApprovalRecord, ApprovalError> {
         approval_data(
             self.http
-                .post(format!("{}/approval-requests", self.base))
+                .post(format!("{}/approval-requests", self.reports))
                 .json(body),
             "raise the approval request",
         )
@@ -559,7 +564,7 @@ impl Matara {
     pub async fn read_approval(&self, run: i64, id: Uuid) -> Result<ApprovalRecord, ApprovalError> {
         approval_data(
             self.http
-                .get(format!("{}/approval-requests/{id}?run={run}", self.base)),
+                .get(format!("{}/approval-requests/{id}?run={run}", self.reports)),
             "read the approval request",
         )
         .await
@@ -568,7 +573,7 @@ impl Matara {
     pub async fn close_approval(&self, run: i64, id: Uuid) -> Result<(), ApprovalError> {
         approval_response(
             self.http
-                .put(format!("{}/approval-requests/{id}/close", self.base))
+                .put(format!("{}/approval-requests/{id}/close", self.reports))
                 .json(&serde_json::json!({"run": run})),
             "close the approval request",
         )
@@ -579,7 +584,7 @@ impl Matara {
     pub async fn heartbeat(&self, run: i64, within: Duration) -> Result<(), ReportError> {
         report(
             self.http
-                .put(format!("{}/heartbeat", self.base))
+                .put(format!("{}/heartbeat", self.reports))
                 .timeout(within)
                 .json(&serde_json::json!({"run": run})),
             "record the heartbeat",
@@ -626,7 +631,7 @@ impl Matara {
         }
         report(
             self.http
-                .post(format!("{}/transcript", self.base))
+                .post(format!("{}/transcript", self.reports))
                 .timeout(Duration::from_secs(30))
                 .json(&body),
             "keep the transcript",
