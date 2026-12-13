@@ -123,7 +123,7 @@ pub struct Attachment {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct Agent {
+pub struct WorkItem {
     pub work_item_id: String,
     pub order_id: String,
     pub floor_id: String,
@@ -154,7 +154,7 @@ pub struct Agent {
     pub stations: Vec<Target>,
 }
 
-impl Agent {
+impl WorkItem {
     pub fn out_of_budget(&self) -> bool {
         self.state == "paused"
     }
@@ -239,7 +239,7 @@ pub struct Matara {
     root: String,
     item: String,
     base: String,
-    reports: String,
+    runner: String,
     run: Arc<AtomicI64>,
 }
 
@@ -336,10 +336,7 @@ impl StationApi {
     pub async fn setup(&self) -> Result<Setup, String> {
         let setup: Setup = data(
             self.http
-                .get(format!(
-                    "{}/rest/v1/stations/{}/setup",
-                    self.root, self.station
-                ))
+                .get(format!("{}/runtime/v1/runner/setup", self.root))
                 .timeout(Duration::from_secs(60)),
             "describe Station setup",
         )
@@ -350,14 +347,11 @@ impl StationApi {
         Ok(setup)
     }
 
-    pub async fn archive(&self, revision: &str, name: &str, size: u64) -> Result<Vec<u8>, String> {
-        let (revision, name) = (segment(revision)?, segment(name)?);
+    pub async fn archive(&self, name: &str, size: u64) -> Result<Vec<u8>, String> {
+        let name = segment(name)?;
         download(
             self.http
-                .get(format!(
-                    "{}/rest/v1/revisions/{revision}/skills/{name}",
-                    self.root
-                ))
+                .get(format!("{}/runtime/v1/runner/skills/{name}", self.root))
                 .header(ACCEPT, "*/*")
                 .timeout(Duration::from_secs(600)),
             size,
@@ -405,7 +399,7 @@ impl Matara {
             http,
             root: root.to_owned(),
             base: format!("{root}/rest/v1/items/{item}"),
-            reports: format!("{root}/runtime/v1/runner"),
+            runner: format!("{root}/runtime/v1/runner"),
             item,
             run: Arc::new(AtomicI64::new(run)),
         })
@@ -444,22 +438,22 @@ impl Matara {
         self.http.clone()
     }
 
-    pub async fn agent(&self) -> Result<Agent, String> {
-        let agent: Agent = data(
+    pub async fn work_item(&self) -> Result<WorkItem, String> {
+        let work_item: WorkItem = data(
             self.http
-                .get(format!("{}/agent", self.base))
+                .get(format!("{}/work-item", self.runner))
                 .timeout(Duration::from_secs(60)),
             "describe the Work Item",
         )
         .await?;
-        if agent.work_item_id != self.item {
-            return Err("Matara agent view names a different Work Item".into());
+        if work_item.work_item_id != self.item {
+            return Err("Matara Work Item view names a different Work Item".into());
         }
-        Ok(agent)
+        Ok(work_item)
     }
 
-    pub async fn localize_files(&self, agent: &mut Agent, dir: &Path) -> Result<(), String> {
-        for attachment in &mut agent.attachments {
+    pub async fn localize_files(&self, work_item: &mut WorkItem, dir: &Path) -> Result<(), String> {
+        for attachment in &mut work_item.attachments {
             let Some(digest) = &attachment.sha256 else {
                 continue;
             };
@@ -508,7 +502,7 @@ impl Matara {
     pub async fn parked(&self) -> Result<(), String> {
         let response = self
             .http
-            .put(format!("{}/parked", self.reports))
+            .put(format!("{}/parked", self.runner))
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -520,7 +514,7 @@ impl Matara {
     pub async fn session(&self, body: &serde_json::Value) -> Result<(), ReportError> {
         report(
             self.http
-                .put(format!("{}/session", self.reports))
+                .put(format!("{}/session", self.runner))
                 .timeout(Duration::from_secs(40))
                 .json(body),
             "record the Session",
@@ -537,10 +531,7 @@ impl Matara {
     ) -> Result<(), ApprovalError> {
         approval_response(
             self.http
-                .put(format!(
-                    "{}/approval-diagnostics/{request_id}",
-                    self.reports
-                ))
+                .put(format!("{}/approval-diagnostics/{request_id}", self.runner))
                 .json(&serde_json::json!({"run": run, "tool_name": tool_name})),
             "report an unsupported approval request",
         )
@@ -554,7 +545,7 @@ impl Matara {
     ) -> Result<ApprovalRecord, ApprovalError> {
         approval_data(
             self.http
-                .post(format!("{}/approval-requests", self.reports))
+                .post(format!("{}/approval-requests", self.runner))
                 .json(body),
             "raise the approval request",
         )
@@ -564,7 +555,7 @@ impl Matara {
     pub async fn read_approval(&self, run: i64, id: Uuid) -> Result<ApprovalRecord, ApprovalError> {
         approval_data(
             self.http
-                .get(format!("{}/approval-requests/{id}?run={run}", self.reports)),
+                .get(format!("{}/approval-requests/{id}?run={run}", self.runner)),
             "read the approval request",
         )
         .await
@@ -573,7 +564,7 @@ impl Matara {
     pub async fn close_approval(&self, run: i64, id: Uuid) -> Result<(), ApprovalError> {
         approval_response(
             self.http
-                .put(format!("{}/approval-requests/{id}/close", self.reports))
+                .put(format!("{}/approval-requests/{id}/close", self.runner))
                 .json(&serde_json::json!({"run": run})),
             "close the approval request",
         )
@@ -584,7 +575,7 @@ impl Matara {
     pub async fn heartbeat(&self, run: i64, within: Duration) -> Result<(), ReportError> {
         report(
             self.http
-                .put(format!("{}/heartbeat", self.reports))
+                .put(format!("{}/heartbeat", self.runner))
                 .timeout(within)
                 .json(&serde_json::json!({"run": run})),
             "record the heartbeat",
@@ -631,7 +622,7 @@ impl Matara {
         }
         report(
             self.http
-                .post(format!("{}/transcript", self.reports))
+                .post(format!("{}/transcript", self.runner))
                 .timeout(Duration::from_secs(30))
                 .json(&body),
             "keep the transcript",
@@ -949,7 +940,7 @@ mod tests {
 
     #[test]
     fn reads_the_handoff_fields() {
-        let a: Agent = serde_json::from_value(serde_json::json!({
+        let a: WorkItem = serde_json::from_value(serde_json::json!({
             "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
             "handoff_rounds": 2, "push_back_round": 1, "commitment": null, "extra": true,
             "station": {"id": "s", "name": "n", "setup": null}
@@ -962,7 +953,7 @@ mod tests {
 
     #[test]
     fn is_out_of_budget_only_while_paused() {
-        let at = |state: &str| -> Agent {
+        let at = |state: &str| -> WorkItem {
             serde_json::from_value(serde_json::json!({
                 "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
                 "station": {"id": "s", "name": "n", "setup": null}
@@ -983,7 +974,7 @@ mod tests {
 
     #[test]
     fn reads_the_attachments() {
-        let a: Agent = serde_json::from_value(serde_json::json!({
+        let a: WorkItem = serde_json::from_value(serde_json::json!({
             "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": "in_work", "pending": 0,
             "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://matara.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
             "station": {"id": "s", "name": "n", "setup": null}
@@ -998,7 +989,7 @@ mod tests {
 
     #[test]
     fn is_done_only_once_accepted_or_cancelled() {
-        let at = |state: &str| -> Agent {
+        let at = |state: &str| -> WorkItem {
             serde_json::from_value(serde_json::json!({
                 "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
                 "station": {"id": "s", "name": "n", "setup": null, "title": null, "job": null, "prompt": null}

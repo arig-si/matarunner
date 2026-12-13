@@ -38,7 +38,7 @@ use crate::{
     config::{Config, MATARA_TOKEN, Secret},
     harness::{self, Harness, SystemPromptRoute, Tools, codex},
     heartbeat::Heartbeat,
-    matara::{self, Agent as Assignment, ApprovalWake, Matara, Profile, StationApi, Woken},
+    matara::{self, ApprovalWake, Matara, Profile, StationApi, Woken, WorkItem},
     prompt,
     ready::{Phase, Readiness},
     relay::Relay,
@@ -90,7 +90,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     }
 }
 
-type Prepared = (Readiness, skills::Installed, Connected, Assignment);
+type Prepared = (Readiness, skills::Installed, Connected, WorkItem);
 
 async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
     let mut ready = Readiness::start(
@@ -137,7 +137,7 @@ async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
         }
     };
     let matara = &connected.matara;
-    let mut assignment = matara.agent().await?;
+    let mut assignment = matara.work_item().await?;
     if assignment.station.id != config.station_id {
         return Err(format!(
             "Work Item {} is supplied by the Station {} ({}), not by the Station {} this runner was set up for",
@@ -207,7 +207,7 @@ async fn work_on(
     ready: Readiness,
     installed: skills::Installed,
     connected: Connected,
-    mut assignment: Assignment,
+    mut assignment: WorkItem,
     reporter: Reporter,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), WorkExit> {
@@ -301,7 +301,7 @@ async fn work_on(
                 heartbeat.now();
                 reopen.notify_one();
                 loop {
-                    match matara.agent().await {
+                    match matara.work_item().await {
                         Ok(_) => {
                             reporter.again();
                             break;
@@ -481,7 +481,7 @@ struct Session {
     meter: Meter,
     transcript: Transcript,
     matara: Matara,
-    assignment: Assignment,
+    assignment: WorkItem,
     profile: Profile,
     system: String,
     workdir: PathBuf,
@@ -958,7 +958,7 @@ impl Session {
             if until <= SystemTime::now() {
                 return Ok(true);
             }
-            match self.read_assignment(false).await {
+            match self.read_work_item(false).await {
                 Ok(Some(a)) if !finished(&a) => {}
                 Ok(_) => return Ok(false),
                 Err(e) => {
@@ -1099,7 +1099,7 @@ impl Session {
         loop {
             // The post-setup read fails fast. Ordinary subsequent reads use bounded
             // backoff, while a due retry waits for a fresh read on each wake or poll.
-            let read = self.read_assignment(!startup && !retrying).await;
+            let read = self.read_work_item(!startup && !retrying).await;
             startup = false;
             let mut a = match read {
                 Ok(Some(a)) => a,
@@ -1174,7 +1174,7 @@ impl Session {
         }
     }
 
-    async fn read_assignment(&mut self, backoff: bool) -> Result<Option<Assignment>, String> {
+    async fn read_work_item(&mut self, backoff: bool) -> Result<Option<WorkItem>, String> {
         // Checking for cancellation must leave other wakes unread on the gate's receiver.
         let mut wakes = self.wakes.clone();
         let read = async {
@@ -1182,7 +1182,7 @@ impl Session {
             loop {
                 // Only wakes during this GET can invalidate its answer.
                 self.wakes.mark_unchanged();
-                match self.matara.agent().await {
+                match self.matara.work_item().await {
                     Err(e) if backoff => {
                         tracing::warn!(error = %e, attempt, "cannot read the Work Item; retrying");
                         if attempt == 5 {
@@ -1208,7 +1208,7 @@ impl Session {
 }
 
 /// Whether the runner is done with the Work Item, with a line in the log that says why.
-fn finished(a: &Assignment) -> bool {
+fn finished(a: &WorkItem) -> bool {
     if a.cancelled() {
         tracing::info!(state = %a.state, pending = a.pending, "the Work Item is Cancelled; stopping");
     } else if a.accepted() {

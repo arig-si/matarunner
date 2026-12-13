@@ -9,7 +9,9 @@ use std::{
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use support::{ITEM, STATION, TOKEN, agent_json, driver, exit, home, log, spawn, start_as, until};
+use support::{
+    ITEM, STATION, TOKEN, driver, exit, home, log, spawn, start_as, until, work_item_json,
+};
 use test_driver::Options;
 
 const SECRET: &str = "driver-secret-5b1c";
@@ -73,7 +75,8 @@ fn mode(p: &Path) -> u32 {
 
 #[tokio::test]
 async fn installs_the_skills_reports_ready_and_works_the_item_it_is_given() {
-    let (fake, floor_url) = start_as(agent_json("answer: done"), Duration::from_millis(100)).await;
+    let (fake, floor_url) =
+        start_as(work_item_json("answer: done"), Duration::from_millis(100)).await;
     with_skill(&fake, "deploy", deploy_skill(), json!(["deploy", "loop"]));
     fake.floor.lock().unwrap().accept_on_return = true;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
@@ -161,7 +164,8 @@ async fn installs_the_skills_reports_ready_and_works_the_item_it_is_given() {
 }
 
 async fn refused(archive: Vec<u8>, sha256: Option<&str>, says: &str) {
-    let (fake, floor_url) = start_as(agent_json("answer: done"), Duration::from_millis(100)).await;
+    let (fake, floor_url) =
+        start_as(work_item_json("answer: done"), Duration::from_millis(100)).await;
     with_skill(&fake, "deploy", archive, json!([]));
     if let Some(s) = sha256 {
         fake.floor.lock().unwrap().setup["skills"][0]["sha256"] = json!(s);
@@ -227,7 +231,7 @@ async fn refuses_to_start_on_an_archive_that_is_not_the_one_named() {
 
 #[tokio::test]
 async fn refuses_a_work_item_of_another_station() {
-    let mut a = agent_json("answer: done");
+    let mut a = work_item_json("answer: done");
     a["station"]["id"] = json!("st-other");
     let (_fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
@@ -288,7 +292,7 @@ fn recorded(path: &Path, kind: &str) -> Vec<Value> {
 #[tokio::test]
 async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
-    let mut a = agent_json("answer: done");
+    let mut a = work_item_json("answer: done");
     a["station"]["mcp_servers"] = json!([{"name": "crm"}]);
     a["profile"] = json!({
         "name": "claude", "harness": "claude_code", "model": "model-x", "effort": null,
@@ -382,7 +386,7 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
 #[tokio::test]
 async fn gives_codex_declared_mcp_servers_in_its_item_config() {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
-    let mut a = agent_json("answer: done");
+    let mut a = work_item_json("answer: done");
     a["station"]["mcp_servers"] = json!([{"name": "crm"}, {"name": "inventory"}]);
     a["profile"] = json!({
         "name": "codex", "harness": "codex", "model": "model-x",
@@ -452,7 +456,7 @@ async fn gives_codex_declared_mcp_servers_in_its_item_config() {
 
 #[tokio::test]
 async fn refuses_harness_settings_it_does_not_know() {
-    let mut a = agent_json("answer: done");
+    let mut a = work_item_json("answer: done");
     a["profile"]["harness_settings"] = json!({"subagents": false});
     let (_fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
@@ -477,7 +481,7 @@ async fn stdio_runner(
     accept: bool,
 ) -> (std::process::Output, PathBuf, support::Fake, Duration) {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
-    let mut a = agent_json("answer: done");
+    let mut a = work_item_json("answer: done");
     a["profile"] =
         json!({"name": "claude", "harness": "claude_code", "model": "model-x", "effort": null});
     let (fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
@@ -542,7 +546,8 @@ async fn exits_after_a_normal_end_though_the_stdio_harness_stays_up() {
 
 /// A runner told its Work Item at start, with one Skill whose archive takes `delay` to arrive.
 async fn slow_preparation(delay: Duration) -> (support::Fake, String, tokio::process::Child) {
-    let (fake, floor_url) = start_as(agent_json("answer: done"), Duration::from_millis(100)).await;
+    let (fake, floor_url) =
+        start_as(work_item_json("answer: done"), Duration::from_millis(100)).await;
     with_skill(&fake, "deploy", deploy_skill(), json!(["deploy"]));
     {
         let mut f = fake.floor.lock().unwrap();
@@ -612,8 +617,8 @@ async fn beats_while_a_slow_skill_is_prepared_before_it_reads_the_work_item() {
     assert!(
         early
             .iter()
-            .all(|b| b.agent_reads == 0 && b.body == json!({"run": 1})),
-        "before /agent is read, the assigned run: {early:?}"
+            .all(|b| b.work_item_reads == 0 && b.body == json!({"run": 1})),
+        "before /work-item is read, the assigned run: {early:?}"
     );
     let out = exit(child, Duration::from_secs(30)).await;
     assert!(out.status.success(), "{}", log(&out));
@@ -715,7 +720,7 @@ exec "$SETUP_TEST_DRIVER"
         )
         .unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut a = agent_json("answer: done");
+        let mut a = work_item_json("answer: done");
         a["profile"] = json!({"name": harness, "harness": harness, "model": "model-x"});
         let profile_home = home.join("profile-home");
         if harness == "claude-code" {
@@ -870,7 +875,7 @@ async fn failed_station_setup_reports_only_its_bounded_tail_before_harness_or_tr
     let launcher = home.join("launch");
     std::fs::write(&launcher, "#!/bin/sh\ntouch harness-started\n").unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut a = agent_json("answer: done");
+    let mut a = work_item_json("answer: done");
     a["profile"] = json!({"name": "codex", "harness": "codex", "model": "model-x"});
     a["station"]["setup"] = json!(
         "# private-script-marker\nyes 🦀 | head -n 10000\nprintf 'stdout-tail\\n'\nprintf 'stderr-tail\\000\\377\\n' >&2\nexit 7\n"
@@ -929,7 +934,7 @@ async fn final_wake_or_shutdown_reaps_station_setup_without_reporting_failure() 
 
     for end in ["cancelled", "accepted", "shutdown"] {
         let home = home();
-        let mut a = agent_json("answer: done");
+        let mut a = work_item_json("answer: done");
         a["profile"] = json!({"name": "claude", "harness": "claude-code", "model": "model-x"});
         a["station"]["setup"] = json!(
             "printf '%s' \"$MATARA_ENV_FILE\" > export-path\nsleep 600 &\nprintf '%s' \"$!\" > setup-child\nwait\n"
@@ -1006,7 +1011,7 @@ async fn invalid_or_failed_export_files_hold_without_logging_contents() {
         let launcher = home.join("launch");
         std::fs::write(&launcher, "#!/bin/sh\ntouch harness-started\n").unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut a = agent_json("answer: done");
+        let mut a = work_item_json("answer: done");
         a["profile"] = json!({"name": "codex", "harness": "codex", "model": "model-x"});
         a["station"]["setup"] = json!(format!(
             "{trace}printf '%s' \"$MATARA_ENV_FILE\" > export-path\nprintf '%s\\n' '{line}' >> \"$MATARA_ENV_FILE\"\nprintf '%s\\n' setup-diagnostic >&2\nexit {code}\n"
@@ -1052,7 +1057,7 @@ async fn installed_codex_observes_the_shell_environment() {
     let proxy_key = std::env::var("MATARUNNER_MODEL_PROXY_KEY").unwrap();
     let home = tempfile::tempdir().unwrap();
     let path = home.path().to_str().unwrap();
-    let mut assignment = agent_json(
+    let mut assignment = work_item_json(
         "Use the shell tool to run exactly this command: /bin/sh ./probe. Then finish the turn.",
     );
     assignment["profile"] = json!({"name": "codex", "harness": "codex", "model": "gpt-6.2-sol"});

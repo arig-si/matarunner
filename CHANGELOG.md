@@ -10,6 +10,7 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- **Upgrade Matara with matarunner.** Read launch data under `/runtime/v1/runner` (#22)
 - **Upgrade Matara with matarunner.** Report on the Run under `/runtime/v1/runner` (#21)
 - **Upgrade Matara with matarunner.** Send the Run on Approval Request calls, now that the runner token names the Runner and not a Run (#20)
 - Hold turns while the Work Item is paused, without Matara's Wanted (#18)

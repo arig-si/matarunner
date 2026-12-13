@@ -57,9 +57,7 @@ pub async fn prepare(station: &StationApi, dir: &Path) -> Result<Installed, Stri
                 "Matara names a Skill {name:?}, which is not a Skill name or is named twice"
             ));
         }
-        let bytes = station
-            .archive(&setup.floor_revision_id, name, skill.size)
-            .await?;
+        let bytes = station.archive(name, skill.size).await?;
         let (name_, sha256, d) = (name.clone(), skill.sha256.clone(), dir.to_owned());
         let summary = blocking(move || {
             let name = name_;
