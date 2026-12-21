@@ -38,7 +38,7 @@ use crate::{
     config::{Config, MATARA_TOKEN, Secret},
     harness::{self, Harness, SystemPromptRoute, Tools, codex},
     heartbeat::Heartbeat,
-    matara::{self, ApprovalWake, Matara, Profile, StationApi, Woken, WorkItem},
+    matara::{self, ApprovalWake, Assignment, Matara, Profile, StationApi, Woken},
     prompt,
     ready::{Phase, Readiness},
     relay::Relay,
@@ -90,7 +90,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     }
 }
 
-type Prepared = (Readiness, skills::Installed, Connected, WorkItem);
+type Prepared = (Readiness, skills::Installed, Connected, Assignment);
 
 async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
     let mut ready = Readiness::start(
@@ -137,22 +137,20 @@ async fn prepare(config: &Config) -> Result<Option<Prepared>, String> {
         }
     };
     let matara = &connected.matara;
-    let mut assignment = matara.work_item().await?;
-    if assignment.station.id != config.station_id {
+    let mut item = matara.work_item().await?;
+    if item.station_id != config.station_id {
         return Err(format!(
-            "Work Item {} is supplied by the Station {} ({}), not by the Station {} this runner was set up for",
-            assignment.work_item_id,
-            assignment.station.name,
-            assignment.station.id,
-            config.station_id
+            "Work Item {} is supplied by the Station {}, not by the Station {} this runner was set up for",
+            item.id, item.station_id, config.station_id
         ));
     }
-    if finished(&assignment) {
+    if finished(&item) {
         return Ok(None);
     }
     matara
-        .localize_files(&mut assignment, &config.home.join("inputs"))
+        .localize_files(&mut item, &config.home.join("inputs"))
         .await?;
+    let assignment = matara.assignment(item).await?;
     Ok(Some((ready, installed, connected, assignment)))
 }
 
@@ -207,7 +205,7 @@ async fn work_on(
     ready: Readiness,
     installed: skills::Installed,
     connected: Connected,
-    mut assignment: WorkItem,
+    mut assignment: Assignment,
     reporter: Reporter,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), WorkExit> {
@@ -219,25 +217,28 @@ async fn work_on(
         heartbeat,
     } = connected;
     let mut ready = ready;
-    let work_item_id = assignment.work_item_id.clone();
-    let profile = assignment.profile.clone().ok_or_else(|| {
+    let work_item_id = assignment.item.id.clone();
+    let profile = assignment.profile().cloned().ok_or_else(|| {
         format!(
             "Work Item {} names no profile of its Station {}",
-            assignment.work_item_id, assignment.station.name
+            assignment.item.id, assignment.station.name
         )
     })?;
     let mcp_servers = matara.mcp_servers(&assignment.station)?;
     let run = matara.run().to_string();
-    let revision_number = assignment.revision_number.to_string();
+    let revision_number = assignment.revision.number.to_string();
     let env = [
         ("MATARA_URL", config.matara_url.as_str()),
-        ("MATARA_FLOOR_NAME", assignment.floor_name.as_str()),
-        ("MATARA_FLOOR_ID", assignment.floor_id.as_str()),
-        ("MATARA_REVISION_ID", assignment.revision_id.as_str()),
+        ("MATARA_FLOOR_NAME", assignment.floor.name.as_str()),
+        ("MATARA_FLOOR_ID", assignment.revision.floor_id.as_str()),
+        ("MATARA_REVISION_ID", assignment.revision.id.as_str()),
         ("MATARA_REVISION", revision_number.as_str()),
         ("MATARA_STATION_NAME", assignment.station.name.as_str()),
         ("MATARA_STATION_ID", assignment.station.id.as_str()),
-        ("MATARA_WORK_ORDER_ID", assignment.order_id.as_str()),
+        (
+            "MATARA_WORK_ORDER_ID",
+            assignment.item.work_order_id.as_str(),
+        ),
         ("MATARA_WORK_ITEM_ID", work_item_id.as_str()),
         ("MATARA_RUN", run.as_str()),
         (MATARA_TOKEN, config.runner_token.expose()),
@@ -326,13 +327,13 @@ async fn work_on(
     };
     let load = skills::to_load(&installed.load_on_start, &has);
     tracing::info!(
-        work_item = %assignment.work_item_id,
+        work_item = %assignment.item.id,
         station = %assignment.station.name,
         profile = %profile.name,
         harness = %profile.harness,
         model = %profile.model,
         effort = profile.effort.as_deref().unwrap_or("default"),
-        state = %assignment.state,
+        state = %assignment.item.state,
         "starting the Station Worker"
     );
     let system = prompt::system(&assignment);
@@ -370,6 +371,7 @@ async fn work_on(
         transcript,
         matara,
         assignment,
+        inbox_seen: 0,
         profile,
         system,
         workdir: config.workdir,
@@ -481,7 +483,9 @@ struct Session {
     meter: Meter,
     transcript: Transcript,
     matara: Matara,
-    assignment: WorkItem,
+    assignment: Assignment,
+    /// The `inbox` events of the wake stream the runner has already acted on.
+    inbox_seen: u64,
     profile: Profile,
     system: String,
     workdir: PathBuf,
@@ -562,8 +566,8 @@ impl TurnIntent {
         Self::Retry { blocks, until }
     }
 
-    fn runnable(&self, out_of_budget: bool, pending: u64) -> bool {
-        !out_of_budget && (!matches!(self, Self::Inbox) || pending > 0)
+    fn runnable(&self, out_of_budget: bool, pending: bool) -> bool {
+        !out_of_budget && (!matches!(self, Self::Inbox) || pending)
     }
 }
 
@@ -727,10 +731,15 @@ impl Session {
             if !self.turn_ready(cx, &intent, turn == last_turn + 1).await? {
                 return Ok(());
             }
+            let (inbox, events) = {
+                let w = self.wakes.borrow();
+                (w.inbox, w.inbox_events)
+            };
+            self.inbox_seen = events;
             let blocks = match intent {
                 TurnIntent::First => self.first_prompt(in_session),
                 TurnIntent::Interrupted => vec![text(prompt::RESUME_INTERRUPTED)],
-                TurnIntent::Inbox => vec![text(prompt::wake(self.assignment.pending))],
+                TurnIntent::Inbox => vec![text(prompt::wake(inbox))],
                 TurnIntent::Declined => vec![text(
                     "A tool permission was declined. Continue the Work Item from where you stopped and leave that tool call declined.",
                 )],
@@ -743,7 +752,7 @@ impl Session {
             }
             tracing::info!(turn, "turn started");
             self.transcript.set_turn(turn);
-            self.transcript.attempt = self.assignment.attempt;
+            self.transcript.attempt = self.assignment.item.attempt;
             self.transcript.prompt(&blocks);
             self.reporter.report(Status::Working { turn });
             let refusals = self.approvals.begin_turn();
@@ -796,7 +805,7 @@ impl Session {
             tracing::info!(skills = ?self.load, "asking the agent to load its skills first");
             blocks.push(text(prompt::load_skills(&self.load)));
         }
-        if self.assignment.state == "in_handoff" {
+        if self.assignment.item.state == "in_handoff" {
             blocks.push(text(prompt::handoff(&self.assignment)));
         } else {
             blocks.push(text(prompt::first_turn(&self.assignment)));
@@ -1120,7 +1129,10 @@ impl Session {
             if finished(&a) || self.cancelled() {
                 return Ok(false);
             }
-            if intent.runnable(a.out_of_budget(), a.pending) {
+            if intent.runnable(
+                a.out_of_budget(),
+                self.wakes.borrow().inbox_events > self.inbox_seen,
+            ) {
                 // A wake during an otherwise runnable read may invalidate its answer.
                 // Leave wakes during blocked reads or parking for wait() to consume.
                 if self.wakes.has_changed().unwrap_or(false) {
@@ -1128,8 +1140,8 @@ impl Session {
                     continue;
                 }
                 // The item's inputs are fixed at creation. Keep the local paths from startup.
-                a.attachments = std::mem::take(&mut self.assignment.attachments);
-                self.assignment = a;
+                a.attachments = std::mem::take(&mut self.assignment.item.attachments);
+                self.assignment.item = a;
                 return Ok(true);
             }
             if a.out_of_budget() {
@@ -1174,7 +1186,7 @@ impl Session {
         }
     }
 
-    async fn read_work_item(&mut self, backoff: bool) -> Result<Option<WorkItem>, String> {
+    async fn read_work_item(&mut self, backoff: bool) -> Result<Option<matara::WorkItem>, String> {
         // Checking for cancellation must leave other wakes unread on the gate's receiver.
         let mut wakes = self.wakes.clone();
         let read = async {
@@ -1208,11 +1220,11 @@ impl Session {
 }
 
 /// Whether the runner is done with the Work Item, with a line in the log that says why.
-fn finished(a: &WorkItem) -> bool {
+fn finished(a: &matara::WorkItem) -> bool {
     if a.cancelled() {
-        tracing::info!(state = %a.state, pending = a.pending, "the Work Item is Cancelled; stopping");
+        tracing::info!(state = %a.state, "the Work Item is Cancelled; stopping");
     } else if a.accepted() {
-        tracing::info!(state = %a.state, pending = a.pending, "the Work Item is Accepted; done");
+        tracing::info!(state = %a.state, "the Work Item is Accepted; done");
     }
     a.finished()
 }

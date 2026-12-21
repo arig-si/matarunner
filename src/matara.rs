@@ -71,14 +71,26 @@ pub struct Station {
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
-    pub mcp_servers: Vec<McpServer>,
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub mcp_server_names: Vec<String>,
     // The setup script is launch input; Secret redacts it from Debug.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub setup: Option<Secret>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct McpServer {
+pub struct Revision {
+    pub id: String,
+    pub number: u64,
+    pub floor_id: String,
+    #[serde(default)]
+    pub handoff_rounds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Floor {
+    pub id: String,
     pub name: String,
 }
 
@@ -113,23 +125,24 @@ pub struct Target {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Attachment {
     pub label: String,
-    /// The File's size in bytes; none for a link.
     #[serde(default)]
-    pub size: Option<u64>,
+    pub url: Option<String>,
     /// The File's sha256, to attach it to a child item by `file_sha256`; none for a link.
     #[serde(default)]
-    pub sha256: Option<String>,
-    pub url: String,
+    pub file_sha256: Option<String>,
+    /// Where the runner keeps a File once it has downloaded it.
+    #[serde(skip)]
+    pub path: Option<String>,
 }
 
+/// The Work Item as the REST API's `WorkItemDetail` gives it.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct WorkItem {
-    pub work_item_id: String,
-    pub order_id: String,
-    pub floor_id: String,
-    pub floor_name: String,
-    pub revision_id: String,
-    pub revision_number: u64,
+    pub id: String,
+    pub work_order_id: String,
+    pub station_id: String,
+    #[serde(default)]
+    pub profile: Option<String>,
     pub title: String,
     pub request: String,
     /// The attempt the item is on.
@@ -138,20 +151,12 @@ pub struct WorkItem {
     #[serde(default)]
     pub acceptance: Option<String>,
     pub state: String,
-    pub pending: u64,
     #[serde(default)]
-    pub handoff_rounds: u64,
-    #[serde(default)]
-    pub push_back_round: u64,
+    pub push_back_count: u64,
     #[serde(default)]
     pub commitment: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
-    pub station: Station,
-    #[serde(default)]
-    pub profile: Option<Profile>,
-    #[serde(default)]
-    pub stations: Vec<Target>,
 }
 
 impl WorkItem {
@@ -171,9 +176,30 @@ impl WorkItem {
     pub fn finished(&self) -> bool {
         self.accepted() || self.cancelled()
     }
+}
 
+/// What the Work Item runs in: its Station and the Station's Revision and Floor, and the
+/// Stations it can hand off to. The runner reads them once, when it starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    pub item: WorkItem,
+    pub station: Station,
+    pub destinations: Vec<Target>,
+    pub revision: Revision,
+    pub floor: Floor,
+}
+
+impl Assignment {
     pub fn rounds_left(&self) -> u64 {
-        self.handoff_rounds.saturating_sub(self.push_back_round)
+        self.revision
+            .handoff_rounds
+            .saturating_sub(self.item.push_back_count)
+    }
+
+    /// The Station's Profile the Work Item names.
+    pub fn profile(&self) -> Option<&Profile> {
+        let name = self.item.profile.as_deref()?;
+        self.station.profiles.iter().find(|p| p.name == name)
     }
 }
 
@@ -198,12 +224,15 @@ pub enum ReportError {
 }
 
 /// What the wake stream has told the runner so far: `count` goes up with each wake, and
-/// `cancelled` is set for good once the Work Item is cancelled, so a turn in flight can
+/// `inbox` is what the stream last said is unread, and `cancelled` is set for good once the Work Item is cancelled, so a turn in flight can
 /// tell a cancel from any other wake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Woken {
     pub count: u64,
     pub cancelled: bool,
+    /// How many `inbox` events the stream has carried, and the count the last one gave.
+    pub inbox_events: u64,
+    pub inbox: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,34 +383,46 @@ impl StationApi {
                 .get(format!("{}/runtime/v1/runner/skills/{name}", self.root))
                 .header(ACCEPT, "*/*")
                 .timeout(Duration::from_secs(600)),
-            size,
+            Size::Exactly(size),
             &format!("download Skill {name}"),
         )
         .await
     }
 }
 
+/// What a download may weigh: a Skill's size is known up front, a File's is not.
+enum Size {
+    Exactly(u64),
+    AtMost(u64),
+}
+
+/// The most the runner takes for one input File.
+const MAX_INPUT_FILE: u64 = 100 * 1024 * 1024;
+
 async fn download(
     request: reqwest::RequestBuilder,
-    size: u64,
+    size: Size,
     what: &str,
 ) -> Result<Vec<u8>, String> {
+    let limit = match size {
+        Size::Exactly(n) | Size::AtMost(n) => n,
+    };
     let mut body = check(request.send().await.map_err(unreachable)?, what)
         .await?
         .bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(unreachable)?;
-        if bytes.len() as u64 + chunk.len() as u64 > size {
+        if bytes.len() as u64 + chunk.len() as u64 > limit {
             return Err(format!(
-                "Matara sent more than {size} bytes while trying to {what}"
+                "Matara sent more than {limit} bytes while trying to {what}"
             ));
         }
         bytes.extend_from_slice(&chunk);
     }
-    if bytes.len() as u64 != size {
+    if matches!(size, Size::Exactly(n) if bytes.len() as u64 != n) {
         return Err(format!(
-            "Matara sent fewer than {size} bytes while trying to {what}"
+            "Matara sent fewer than {limit} bytes while trying to {what}"
         ));
     }
     Ok(bytes)
@@ -421,9 +462,9 @@ impl Matara {
     pub fn mcp_servers(&self, station: &Station) -> Result<McpServers, String> {
         let matara = self.mcp_url();
         let mut external = BTreeMap::new();
-        for server in &station.mcp_servers {
-            let name = segment(&server.name)
-                .map_err(|_| "Matara sent a Station mcp_servers entry with an invalid name")?;
+        for name in &station.mcp_server_names {
+            let name = segment(name)
+                .map_err(|_| "Matara sent a Station mcp_server_names entry with an invalid name")?;
             if name == TOOLS_SERVER || external.contains_key(name) {
                 return Err(format!(
                     "Matara sent a reserved or duplicate Station MCP name: {name}"
@@ -449,33 +490,60 @@ impl Matara {
             "describe the Work Item",
         )
         .await?;
-        if work_item.work_item_id != self.item {
+        if work_item.id != self.item {
             return Err("Matara Work Item view names a different Work Item".into());
         }
         Ok(work_item)
     }
 
+    async fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        what: &str,
+    ) -> Result<T, String> {
+        data(
+            self.http
+                .get(format!("{}/{path}", self.runner))
+                .timeout(Duration::from_secs(60)),
+            what,
+        )
+        .await
+    }
+
+    /// Reads what the Work Item runs in.
+    pub async fn assignment(&self, item: WorkItem) -> Result<Assignment, String> {
+        let station: Station = self.read("station", "describe the Station").await?;
+        if station.id != item.station_id {
+            return Err("Matara Station view names a different Station".into());
+        }
+        let destinations = self
+            .read("stations", "list the Stations to hand off to")
+            .await?;
+        let revision = self.read("revision", "describe the Revision").await?;
+        let floor = self.read("floor", "describe the Floor").await?;
+        Ok(Assignment {
+            item,
+            station,
+            destinations,
+            revision,
+            floor,
+        })
+    }
+
     pub async fn localize_files(&self, work_item: &mut WorkItem, dir: &Path) -> Result<(), String> {
         for attachment in &mut work_item.attachments {
-            let Some(digest) = &attachment.sha256 else {
+            let Some(digest) = &attachment.file_sha256 else {
                 continue;
             };
-            let path = format!("/worker/v1/attachments/{digest}");
-            if digest.len() != 64
-                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-                || attachment.url != path
-            {
-                return Err("invalid Matara File attachment path or digest".into());
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid Matara File attachment digest".into());
             }
-            let size = attachment
-                .size
-                .ok_or("Matara File attachment has no size")?;
             let bytes = download(
                 self.http
-                    .get(format!("{}{path}", self.root))
+                    .get(format!("{}/worker/v1/attachments/{digest}", self.root))
                     .header(ACCEPT, "*/*")
                     .timeout(Duration::from_secs(600)),
-                size,
+                Size::AtMost(MAX_INPUT_FILE),
                 "download the input File",
             )
             .await?;
@@ -497,7 +565,7 @@ impl Matara {
             })
             .await
             .map_err(|e| e.to_string())??;
-            attachment.url = local.to_string_lossy().into_owned();
+            attachment.path = Some(local.to_string_lossy().into_owned());
         }
         Ok(())
     }
@@ -723,7 +791,11 @@ impl Matara {
                 match wake_of(&event) {
                     Some(Wake::Inbox(pending)) if pending > 0 => {
                         tracing::info!(pending, "woken: something new in the inbox");
-                        tx.send_modify(|w| w.count += 1);
+                        tx.send_modify(|w| {
+                            w.count += 1;
+                            w.inbox_events += 1;
+                            w.inbox = pending;
+                        });
                     }
                     Some(Wake::Inbox(_)) => {}
                     Some(Wake::ApprovalChanged(revision)) => {
@@ -941,31 +1013,76 @@ mod tests {
         assert_eq!(wake_of("event: wanted\ndata: {\"value\":\"idle\"}"), None);
     }
 
+    fn item(state: &str) -> WorkItem {
+        serde_json::from_value(serde_json::json!({
+            "id": "w", "work_order_id": "o", "station_id": "s", "profile": null,
+            "title": "t", "request": "r", "state": state, "attempt": 1, "push_back_count": 0,
+            "budget_nano": 1, "spent_nano": 0
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn reads_the_handoff_fields() {
-        let a: WorkItem = serde_json::from_value(serde_json::json!({
-            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back", "pending": 0,
-            "handoff_rounds": 2, "push_back_round": 1, "commitment": null, "extra": true,
-            "station": {"id": "s", "name": "n", "setup": null}
-        }))
-        .unwrap();
-        assert_eq!(a.acceptance.as_deref(), Some("a"));
+        let a = Assignment {
+            item: serde_json::from_value(serde_json::json!({
+                "id": "w", "work_order_id": "o", "station_id": "s", "profile": "quick",
+                "title": "t", "request": "r", "acceptance": "a", "state": "pushed_back",
+                "push_back_count": 1, "commitment": null, "extra": true
+            }))
+            .unwrap(),
+            station: serde_json::from_value(serde_json::json!({
+                "id": "s", "name": "n", "setup": null, "mcp_server_names": ["crm"],
+                "profiles": [
+                    {"name": "slow", "harness": "codex", "model": "m", "effort": null, "harness_settings": {}},
+                    {"name": "quick", "harness": "claude-code", "model": "m2", "effort": "low", "harness_settings": {}}
+                ]
+            }))
+            .unwrap(),
+            destinations: vec![],
+            revision: serde_json::from_value(serde_json::json!({
+                "id": "rev", "number": 12, "floor_id": "f", "handoff_rounds": 2
+            }))
+            .unwrap(),
+            floor: serde_json::from_value(serde_json::json!({"id": "f", "name": "Floor"})).unwrap(),
+        };
+        assert_eq!(a.item.acceptance.as_deref(), Some("a"));
         assert_eq!(a.rounds_left(), 1);
-        assert!(a.attachments.is_empty(), "none sent reads as none");
+        assert!(a.item.attachments.is_empty(), "none sent reads as none");
+        assert_eq!(a.profile().unwrap().model, "m2");
+        assert_eq!(a.station.mcp_server_names, ["crm"]);
+    }
+
+    #[test]
+    fn has_no_profile_when_the_item_names_none() {
+        let mut a = Assignment {
+            item: item("in_work"),
+            station: serde_json::from_value(
+                serde_json::json!({"id": "s", "name": "n", "setup": null}),
+            )
+            .unwrap(),
+            destinations: vec![],
+            revision: Revision {
+                id: "r".into(),
+                number: 1,
+                floor_id: "f".into(),
+                handoff_rounds: 0,
+            },
+            floor: Floor {
+                id: "f".into(),
+                name: "F".into(),
+            },
+        };
+        assert!(a.profile().is_none());
+        a.item.profile = Some("gone".into());
+        assert!(a.profile().is_none());
     }
 
     #[test]
     fn is_out_of_budget_only_while_paused() {
-        let at = |state: &str| -> WorkItem {
-            serde_json::from_value(serde_json::json!({
-                "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
-                "station": {"id": "s", "name": "n", "setup": null}
-            }))
-            .unwrap()
-        };
-        assert!(at("paused").out_of_budget());
-        assert!(!at("in_work").out_of_budget());
-        assert!(!at("in_review").out_of_budget());
+        assert!(item("paused").out_of_budget());
+        assert!(!item("in_work").out_of_budget());
+        assert!(!item("in_review").out_of_budget());
     }
 
     #[test]
@@ -978,27 +1095,23 @@ mod tests {
     #[test]
     fn reads_the_attachments() {
         let a: WorkItem = serde_json::from_value(serde_json::json!({
-            "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": "in_work", "pending": 0,
-            "attachments": [{"label": "Spec", "size": 12, "sha256": "abc", "url": "http://matara.example/x"}, {"label": "Docs", "size": null, "url": "https://example.com/docs"}],
-            "station": {"id": "s", "name": "n", "setup": null}
+            "id": "w", "work_order_id": "o", "station_id": "s", "title": "t", "request": "r", "state": "in_work",
+            "attachments": [{"label": "Spec", "file_sha256": "abc"}, {"label": "Docs", "url": "https://example.com/docs"}]
         }))
         .unwrap();
         assert_eq!(a.attachments.len(), 2);
-        assert_eq!(a.attachments[0].size, Some(12));
-        assert_eq!(a.attachments[0].sha256.as_deref(), Some("abc"));
-        assert_eq!(a.attachments[1].size, None);
-        assert_eq!(a.attachments[1].sha256, None);
+        assert_eq!(a.attachments[0].file_sha256.as_deref(), Some("abc"));
+        assert_eq!(a.attachments[0].url, None);
+        assert_eq!(a.attachments[1].file_sha256, None);
+        assert_eq!(
+            a.attachments[1].url.as_deref(),
+            Some("https://example.com/docs")
+        );
     }
 
     #[test]
     fn is_done_only_once_accepted_or_cancelled() {
-        let at = |state: &str| -> WorkItem {
-            serde_json::from_value(serde_json::json!({
-                "work_item_id": "w", "order_id": "o", "floor_id": "f", "floor_name": "Floor", "revision_id": "rev", "revision_number": 12, "title": "t", "request": "r", "state": state, "pending": 0,
-                "station": {"id": "s", "name": "n", "setup": null, "title": null, "job": null, "prompt": null}
-            }))
-            .unwrap()
-        };
+        let at = item;
         assert!(at("accepted").accepted() && at("accepted").finished());
         assert!(at("cancelled").cancelled() && at("cancelled").finished());
         assert!(!at("cancelled").accepted() && !at("accepted").cancelled());

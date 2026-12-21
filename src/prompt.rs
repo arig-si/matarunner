@@ -1,12 +1,12 @@
 use std::fmt::Write;
 
-use crate::matara::WorkItem;
+use crate::matara::Assignment;
 
 pub const TOOLS_SERVER: &str = "matara";
 
 pub const RESUME_INTERRUPTED: &str = "The runner restarted before it recorded the end of your last turn. Check the current Work Item and inbox, then continue from where you stopped. Do not repeat actions already done.";
 
-pub fn system(a: &WorkItem) -> String {
+pub fn system(a: &Assignment) -> String {
     let st = &a.station;
     let mut s = format!("You are the Station Worker of the Station {}", st.name);
     if let Some(t) = st.title.as_deref().filter(|t| !t.is_empty()) {
@@ -25,11 +25,11 @@ pub fn system(a: &WorkItem) -> String {
          Use ask to send an Ask and answer to reply to one.",
     );
     s.push_str("\n\nHandoff comes first. Before you work on your item, review it: find what is ambiguous and what you would push back on. Then commit to it with commit_work_item, stating your understanding of it, or push back with push_back, giving your reasons. Your Customer replies by amending the item or keeping it as it is, and you review it again. After the item's rounds of push back you can no longer push back: disagree and commit. Do not do the work during handoff; light work to learn what committing takes is fine. Once you commit, your item is in work: go on in the same turn and do the work. No message tells you to start. Your Customer may amend the item later, which sends it back to handoff with fresh rounds of push back. For an item you create you are its Customer: reply to its supplier's push back with amend_work_item.");
-    if a.stations.is_empty() {
+    if a.destinations.is_empty() {
         s.push_str("\n\nYou send to no Stations.");
     } else {
         s.push_str("\n\nStations you send to:");
-        for t in &a.stations {
+        for t in &a.destinations {
             let _ = write!(s, "\n- {}", t.name);
             if let Some(title) = t.title.as_deref().filter(|x| !x.is_empty()) {
                 let _ = write!(s, " ({title})");
@@ -65,23 +65,23 @@ pub fn system(a: &WorkItem) -> String {
 }
 
 /// The item's inputs for the Station, led by a blank line; empty when it has none.
-pub fn inputs(a: &WorkItem) -> String {
-    if a.attachments.is_empty() {
+pub fn inputs(a: &Assignment) -> String {
+    if a.item.attachments.is_empty() {
         return String::new();
     }
     let mut s = String::from("\n\nInputs attached to this item:");
-    for x in &a.attachments {
-        match x.size {
-            Some(n) => match x.sha256.as_deref() {
-                Some(sha) => {
-                    let _ = write!(s, "\n- {} ({n} bytes, sha256 {sha}): {}", x.label, x.url);
-                }
-                None => {
-                    let _ = write!(s, "\n- {} ({n} bytes): {}", x.label, x.url);
-                }
-            },
-            None => {
-                let _ = write!(s, "\n- {}: {}", x.label, x.url);
+    for x in &a.item.attachments {
+        match (&x.file_sha256, &x.path, &x.url) {
+            (Some(sha), path, _) => {
+                let _ = write!(
+                    s,
+                    "\n- {} (sha256 {sha}): {}",
+                    x.label,
+                    path.as_deref().unwrap_or_default()
+                );
+            }
+            (None, _, url) => {
+                let _ = write!(s, "\n- {}: {}", x.label, url.as_deref().unwrap_or_default());
             }
         }
     }
@@ -90,11 +90,11 @@ pub fn inputs(a: &WorkItem) -> String {
 }
 
 /// The first turn of an item that is not in handoff: its request, then its inputs.
-pub fn first_turn(a: &WorkItem) -> String {
-    format!("{}{}", a.request, inputs(a))
+pub fn first_turn(a: &Assignment) -> String {
+    format!("{}{}", a.item.request, inputs(a))
 }
 
-pub fn handoff(a: &WorkItem) -> String {
+pub fn handoff(a: &Assignment) -> String {
     let rounds = match a.rounds_left() {
         0 => "You have no rounds of push back left: commit to it.".to_owned(),
         1 => "You have 1 round of push back.".to_owned(),
@@ -102,10 +102,11 @@ pub fn handoff(a: &WorkItem) -> String {
     };
     format!(
         "You have a new work item in handoff: {}.\nTitle: {}\n\nRequest:\n{}\n\nAcceptance check (your Customer will judge your result against this):\n{}{}\n\nReview it, then commit to it with commit_work_item, stating your understanding, or push back with push_back, giving your reasons. {rounds} Do not do the work before you commit; you may make Asks and create work items to learn what committing takes. Once you have committed, the item is in work: do the work in the same turn.",
-        a.work_item_id,
-        a.title,
-        a.request,
-        a.acceptance
+        a.item.id,
+        a.item.title,
+        a.item.request,
+        a.item
+            .acceptance
             .as_deref()
             .filter(|x| !x.trim().is_empty())
             .unwrap_or("(none given)"),
@@ -136,37 +137,45 @@ pub fn wake(pending: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matara::{Attachment, Station, Target, TargetProfile};
+    use crate::matara::{Attachment, Floor, Revision, Station, Target, TargetProfile, WorkItem};
 
-    fn work_item() -> WorkItem {
-        WorkItem {
-            work_item_id: "w".into(),
-            order_id: "o".into(),
-            floor_id: "f".into(),
-            floor_name: "Floor".into(),
-            revision_id: "rev".into(),
-            revision_number: 12,
-            title: "t".into(),
-            request: "r".into(),
-            attempt: 1,
-            acceptance: None,
-            state: "in_work".into(),
-            pending: 0,
-            handoff_rounds: 2,
-            push_back_round: 0,
-            commitment: None,
-            attachments: vec![],
+    fn work_item() -> Assignment {
+        Assignment {
+            item: WorkItem {
+                id: "w".into(),
+                work_order_id: "o".into(),
+                station_id: "s".into(),
+                profile: None,
+                title: "t".into(),
+                request: "r".into(),
+                attempt: 1,
+                acceptance: None,
+                state: "in_work".into(),
+                push_back_count: 0,
+                commitment: None,
+                attachments: vec![],
+            },
+            revision: Revision {
+                id: "rev".into(),
+                number: 12,
+                floor_id: "f".into(),
+                handoff_rounds: 2,
+            },
+            floor: Floor {
+                id: "f".into(),
+                name: "Floor".into(),
+            },
             station: Station {
                 id: "s".into(),
                 name: "alpha".into(),
                 title: Some("Lead".into()),
                 job: Some("Plans the work".into()),
                 prompt: Some("Be brief.".into()),
-                mcp_servers: vec![],
+                profiles: vec![],
+                mcp_server_names: vec![],
                 setup: None,
             },
-            profile: None,
-            stations: vec![Target {
+            destinations: vec![Target {
                 name: "beta".into(),
                 title: None,
                 job: Some("Does the work".into()),
@@ -215,8 +224,8 @@ mod tests {
     #[test]
     fn hands_off_the_item_with_the_rounds_left() {
         let mut a = work_item();
-        a.state = "in_handoff".into();
-        a.acceptance = Some("It is planned".into());
+        a.item.state = "in_handoff".into();
+        a.item.acceptance = Some("It is planned".into());
         let h = handoff(&a);
         assert!(h.starts_with(
             "You have a new work item in handoff: w.\nTitle: t\n\nRequest:\nr\n\nAcceptance check"
@@ -225,8 +234,8 @@ mod tests {
         assert!(h.contains("You have 2 rounds of push back."));
         assert!(h.contains("Do not do the work before you commit"));
         assert!(h.ends_with("the item is in work: do the work in the same turn."));
-        a.push_back_round = 2;
-        a.acceptance = None;
+        a.item.push_back_count = 2;
+        a.item.acceptance = None;
         let h = handoff(&a);
         assert!(h.contains("(none given)"));
         assert!(h.contains("no rounds of push back left"));
@@ -234,20 +243,20 @@ mod tests {
         assert!(!h.contains("pass inputs on"), "{h}");
     }
 
-    fn with_inputs() -> WorkItem {
+    fn with_inputs() -> Assignment {
         let mut a = work_item();
-        a.attachments = vec![
+        a.item.attachments = vec![
             Attachment {
                 label: "Spec".into(),
-                size: Some(20),
-                sha256: Some("abc".into()),
-                url: "http://matara.example/worker/v1/attachments/abc".into(),
+                url: None,
+                file_sha256: Some("abc".into()),
+                path: Some("/home/matarunner/inputs/w/abc".into()),
             },
             Attachment {
                 label: "Docs".into(),
-                size: None,
-                sha256: None,
-                url: "https://example.com/docs".into(),
+                url: Some("https://example.com/docs".into()),
+                file_sha256: None,
+                path: None,
             },
         ];
         a
@@ -256,12 +265,12 @@ mod tests {
     #[test]
     fn the_handoff_lists_the_inputs_and_says_to_pass_them_on_by_intent() {
         let mut a = with_inputs();
-        a.state = "in_handoff".into();
-        a.acceptance = Some("It is planned".into());
+        a.item.state = "in_handoff".into();
+        a.item.acceptance = Some("It is planned".into());
         let h = handoff(&a);
         assert!(
             h.contains(
-                "It is planned\n\nInputs attached to this item:\n- Spec (20 bytes, sha256 abc): http://matara.example/worker/v1/attachments/abc\n- Docs: https://example.com/docs\nA Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent: attach to each child the inputs it needs, and no others, with the `attachments` argument of `create_work_item`: a File input by its `file_sha256` (the sha256 shown above), a link by its `url`."
+                "It is planned\n\nInputs attached to this item:\n- Spec (sha256 abc): /home/matarunner/inputs/w/abc\n- Docs: https://example.com/docs\nA Station further down sees an input only if you attach the same File to the child item you create, so pass inputs on by intent: attach to each child the inputs it needs, and no others, with the `attachments` argument of `create_work_item`: a File input by its `file_sha256` (the sha256 shown above), a link by its `url`."
             ),
             "{h}"
         );
@@ -277,9 +286,7 @@ mod tests {
         assert_eq!(first_turn(&work_item()), "r");
         let t = first_turn(&with_inputs());
         assert!(t.starts_with("r\n\nInputs attached to this item"), "{t}");
-        assert!(t.contains(
-            "- Spec (20 bytes, sha256 abc): http://matara.example/worker/v1/attachments/abc"
-        ));
+        assert!(t.contains("- Spec (sha256 abc): /home/matarunner/inputs/w/abc"));
         assert!(t.contains("- Docs: https://example.com/docs"));
         assert!(t.contains("attach the same File to the child item you create"));
     }

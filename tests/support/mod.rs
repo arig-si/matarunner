@@ -272,22 +272,27 @@ impl Fake {
     }
 }
 
+/// The fixture the fake serves, one JSON object: the Work Item's fields, and under `station`,
+/// `profile` (the one the item names, listed among its Station's profiles), `stations`,
+/// `revision` and `floor` what Matara serves on each of its own routes.
 pub fn work_item_json(request: &str) -> Value {
     json!({
-        "work_item_id": ITEM,
-        "floor_id": "floor-1", "floor_name": "Floor One", "revision_id": "rev-1", "revision_number": 12, "order_id": "order-1",
+        "id": ITEM,
+        "work_order_id": "order-1",
+        "station_id": "st-1",
         "title": "Plan the launch",
         "request": request,
         "acceptance": "The plan is written down",
         "state": "in_work",
-        "pending": 0,
-        "handoff_rounds": 2,
-        "push_back_round": 0,
+        "attempt": 1,
+        "push_back_count": 0,
         "commitment": null,
-        "station": {"id": "st-1", "name": "alpha", "setup": null, "title": "Lead", "job": "Splits work for others", "prompt": "Alpha's private prompt: be terse."},
+        "station": {"id": "st-1", "name": "alpha", "setup": null, "title": "Lead", "job": "Splits work for others", "prompt": "Alpha's private prompt: be terse.", "mcp_server_names": []},
         "profile": {"name": "remote", "harness": "remote-acp", "model": "model-x", "effort": "high"},
+        "revision": {"id": "rev-1", "number": 12, "floor_id": "floor-1", "handoff_rounds": 2},
+        "floor": {"id": "floor-1", "name": "Floor One"},
         "stations": [{
-            "name": "beta", "title": "Worker", "job": "Does small tasks", "load": 0,
+            "id": "st-2", "name": "beta", "title": "Worker", "job": "Does small tasks",
             "profiles": [
                 {"name": "quick", "harness": "claude-code", "model": "model-q", "effort": "low", "when": "tiny tasks", "cost_hint": "cheap", "recommended": true},
                 {"name": "careful", "harness": "codex", "model": "model-c", "when": "careful tasks"}
@@ -343,6 +348,10 @@ pub async fn start_as(assignment: Value, result_after: Duration) -> (Fake, Strin
             get(|| async { "extension-ready" }),
         )
         .route("/runtime/v1/runner/work-item", get(work_item))
+        .route("/runtime/v1/runner/station", get(station))
+        .route("/runtime/v1/runner/stations", get(stations))
+        .route("/runtime/v1/runner/revision", get(revision))
+        .route("/runtime/v1/runner/floor", get(floor_view))
         .route("/runtime/v1/runner/wake", get(wake))
         .route("/worker/v1/spend", post(usage))
         .route("/runtime/v1/runner/parked", put(parked))
@@ -389,16 +398,37 @@ async fn work_item(State(f): State<Fake>) -> Response {
                 .into_response();
         }
         a["state"] = json!(floor.state);
-        a["pending"] = json!(floor.inbox.len());
         a["request"] = json!(floor.request);
-        a["push_back_round"] = json!(floor.push_back_round);
+        a["push_back_count"] = json!(floor.push_back_round);
         floor.hold_work_item_read.take()
     };
     if let Some((captured, release)) = hold {
         captured.send(()).unwrap();
         release.await.unwrap();
     }
+    a["profile"] = a["profile"]["name"].clone();
+    for part in ["station", "stations", "revision", "floor"] {
+        a.as_object_mut().unwrap().remove(part);
+    }
     Json(json!({"data": a})).into_response()
+}
+
+async fn station(State(f): State<Fake>) -> Json<Value> {
+    let mut station = f.work_item["station"].clone();
+    station["profiles"] = json!([f.work_item["profile"]]);
+    Json(json!({"data": station}))
+}
+
+async fn stations(State(f): State<Fake>) -> Json<Value> {
+    Json(json!({"data": f.work_item["stations"]}))
+}
+
+async fn revision(State(f): State<Fake>) -> Json<Value> {
+    Json(json!({"data": f.work_item["revision"]}))
+}
+
+async fn floor_view(State(f): State<Fake>) -> Json<Value> {
+    Json(json!({"data": f.work_item["floor"]}))
 }
 
 /// Matara `PUT /runtime/v1/runner/session`.
