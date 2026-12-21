@@ -397,7 +397,7 @@ enum Size {
 }
 
 /// The most the runner takes for one input File.
-const MAX_INPUT_FILE: u64 = 1 << 30;
+const MAX_INPUT_FILE: u64 = 100 * 1024 * 1024;
 
 async fn download(
     request: reqwest::RequestBuilder,
