@@ -232,7 +232,7 @@ async fn refuses_to_start_on_an_archive_that_is_not_the_one_named() {
 #[tokio::test]
 async fn refuses_a_work_item_of_another_station() {
     let mut a = work_item_json("answer: done");
-    a["station"]["id"] = json!("st-other");
+    a["station_id"] = json!("st-other");
     let (_fake, floor_url) = start_as(a, Duration::from_millis(100)).await;
     let (record, remote_url) = driver(Options::new(SECRET)).await;
     let out = exit(
@@ -293,7 +293,7 @@ fn recorded(path: &Path, kind: &str) -> Vec<Value> {
 async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
     let mut a = work_item_json("answer: done");
-    a["station"]["mcp_servers"] = json!([{"name": "crm"}]);
+    a["station"]["mcp_server_names"] = json!(["crm"]);
     a["profile"] = json!({
         "name": "claude", "harness": "claude_code", "model": "model-x", "effort": null,
         "harness_settings": {"settings_json": {"model": "model-x", "permissions": {"deny": ["WebFetch"]}}, "subagents": false},
@@ -387,7 +387,7 @@ async fn gives_claude_code_its_settings_its_skills_and_what_to_load_first() {
 async fn gives_codex_declared_mcp_servers_in_its_item_config() {
     let bin = tokio::task::spawn_blocking(driver_binary).await.unwrap();
     let mut a = work_item_json("answer: done");
-    a["station"]["mcp_servers"] = json!([{"name": "crm"}, {"name": "inventory"}]);
+    a["station"]["mcp_server_names"] = json!(["crm", "inventory"]);
     a["profile"] = json!({
         "name": "codex", "harness": "codex", "model": "model-x",
         "harness_settings": {

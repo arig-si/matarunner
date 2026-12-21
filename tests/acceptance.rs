@@ -763,7 +763,6 @@ async fn takes_no_turn_for_what_is_unread_once_accepted() {
     assert!(out.status.success(), "{log}");
     assert_eq!(record.of("prompt").len(), 1, "{log}");
     assert!(log.contains("the Work Item is Accepted; done"), "{log}");
-    assert!(log.contains("pending=1"), "{log}");
 }
 
 #[tokio::test]
@@ -956,14 +955,14 @@ async fn presents_its_secret_and_fails_with_a_wrong_one() {
 fn with_inputs(request: &str) -> Value {
     let mut a = support::work_item_json(request);
     a["attachments"] = json!([
-        {"label": "Spec", "size": 2, "sha256": support::FILE_DIGEST, "url": format!("/worker/v1/attachments/{}", support::FILE_DIGEST)},
-        {"label": "Docs", "size": null, "url": "https://example.com/docs"}
+        {"label": "Spec", "file_sha256": support::FILE_DIGEST},
+        {"label": "Docs", "url": "https://example.com/docs"}
     ]);
     a
 }
 
 fn assert_localized_spec(prompt: &str) {
-    let prefix = format!("- Spec (2 bytes, sha256 {}): ", support::FILE_DIGEST);
+    let prefix = format!("- Spec (sha256 {}): ", support::FILE_DIGEST);
     let path = prompt
         .lines()
         .find_map(|line| line.strip_prefix(&prefix))

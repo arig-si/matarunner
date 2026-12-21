@@ -10,6 +10,7 @@ All notable changes to matarunner are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- **Upgrade Matara with matarunner.** Read the Station, its Revision and Floor, and its handoff destinations from their own Runner API routes, and take the unread inbox from the wake stream, now that Matara's Work Item read no longer composes them (#27)
 - **Upgrade Matara with matarunner.** Call the Worker API under `/worker/v1` and wake under the Runner API (#23)
 - **Upgrade Matara with matarunner.** Read launch data under `/runtime/v1/runner` (#22)
 - **Upgrade Matara with matarunner.** Report on the Run under `/runtime/v1/runner` (#21)
